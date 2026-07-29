@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light">
+<meta name="theme-color" content="#E9EDE7">
+<meta name="apple-mobile-web-app-title" content="Route Board">
+<title>Route Board · Greußenheim → Cherbourg</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" sizes="180x180" href="icon-180.png">
+<link rel="icon" type="image/png" sizes="192x192" href="icon-192.png">
+<link rel="icon" type="image/svg+xml" href="icon.svg">
+<link rel="stylesheet" href="leaflet.css">
+<link rel="stylesheet" href="app.css">
+</head>
+<body data-standalone="0" data-base="__BASE__" data-build="__BUILD__">
+
+<div id="app">
+  <div id="map" role="application" aria-label="Route map"></div>
+
+  <div id="tools">
+    <button class="tool" id="t-loc" aria-pressed="false" aria-label="Find my location">
+      <span aria-hidden="true">◎</span></button>
+    <button class="tool" id="t-pin" aria-label="Set position to map centre">
+      <span aria-hidden="true">⊕</span></button>
+    <button class="tool" id="t-fit" aria-label="Zoom to whole route">
+      <span aria-hidden="true">⤢</span></button>
+    <button class="tool" id="t-layers" aria-label="Basemap" aria-expanded="false">
+      <span aria-hidden="true">▤</span></button>
+  </div>
+
+  <div id="basemaps" hidden role="group" aria-label="Basemap choice"></div>
+
+  <div id="banner" hidden role="status"></div>
+
+  <aside id="sheet" data-open="0" aria-label="Route information">
+    <button id="handle" aria-expanded="false" aria-controls="sheetbody">
+      <span class="grip" aria-hidden="true"></span>
+      <span class="ttl">Greußenheim → Cherbourg</span>
+      <span class="sub num" id="handle-info">1187 km</span>
+    </button>
+
+    <div id="sheetbody">
+
+      <section id="pos" aria-label="Your position">
+        <div class="posrow">
+          <div>
+            <div class="kmbig num" id="pos-km">—</div>
+            <div class="lbl" id="pos-lbl">Position not set</div>
+          </div>
+          <button class="btn ghost" id="pos-stop" hidden>Stop GPS</button>
+        </div>
+        <p id="pos-msg" class="msg" hidden></p>
+        <ul id="ahead" class="ahead"></ul>
+      </section>
+
+      <nav class="tabs" role="tablist" aria-label="Sections">
+        <button role="tab" aria-selected="true"  data-tab="ahead">Ahead</button>
+        <button role="tab" aria-selected="false" data-tab="layers">Layers</button>
+        <button role="tab" aria-selected="false" data-tab="profile">Profile</button>
+        <button role="tab" aria-selected="false" data-tab="info">Info</button>
+      </nav>
+
+      <section class="panel" data-panel="ahead">
+        <p class="eyebrow">Next along the route</p>
+        <ul id="next-list" class="ahead"></ul>
+        <p class="note">Distances ahead are measured <b>along the route</b>.
+          “Off route” is a straight-line perpendicular distance to the route
+          line, not a cycling detour.</p>
+      </section>
+
+      <section class="panel" data-panel="layers" hidden>
+        <p class="eyebrow">Show on map</p>
+        <div id="cats"></div>
+        <p class="eyebrow" style="margin-top:16px">Maximum distance from route</p>
+        <input id="off" type="range" min="100" max="5000" step="100" value="3000"
+               aria-label="Maximum straight-line distance from the route, metres">
+        <div class="lab"><span>100 m</span><span class="num" id="offv">3000 m</span><span>5 km</span></div>
+        <p class="eyebrow" style="margin-top:16px">Jump to kilometre</p>
+        <div class="jump">
+          <input id="kmbox" class="num" type="number" inputmode="decimal" min="0" max="1188"
+                 placeholder="740" aria-label="Kilometre along the route">
+          <button class="btn" id="kmgo">Go</button>
+        </div>
+      </section>
+
+      <section class="panel" data-panel="profile" hidden>
+        <p class="eyebrow">Elevation</p>
+        <div id="strip">
+          <canvas id="cv" role="img" aria-label="Elevation profile along the route"></canvas>
+          <div id="cursor" aria-hidden="true"></div>
+        </div>
+        <div class="profrow">
+          <div class="num" id="prof-read">—</div>
+          <div class="profbtns">
+            <button class="btn ghost" id="prof-show" disabled>Show on map</button>
+            <button class="btn ghost" id="prof-clear" disabled>Clear pin</button>
+          </div>
+        </div>
+        <p class="note" id="prof-note"></p>
+      </section>
+
+      <section class="panel" data-panel="info" hidden>
+        <p class="eyebrow">Data</p>
+        <div id="info"></div>
+        <button class="btn" id="diag">Copy diagnostic report</button>
+        <pre id="diagout" hidden tabindex="0"></pre>
+      </section>
+
+    </div>
+  </aside>
+</div>
+
+<script src="leaflet.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

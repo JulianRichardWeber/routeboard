@@ -1,0 +1,14 @@
+{
+  "name": "routeboard-app",
+  "private": true,
+  "type": "module",
+  "description": "Route Board test harness. The app itself has no build-time dependencies -- Leaflet is vendored in src/, and build.py needs only Python's standard library.",
+  "scripts": {
+    "test": "node test.mjs",
+    "serve": "python3 serve.py 8099 docs",
+    "build": "python3 build.py --gpx route-full.gpx --data app-data.json --summary summary.json --provenance provenance.json --base /routeboard/ --out docs"
+  },
+  "devDependencies": {
+    "puppeteer": "^24"
+  }
+}

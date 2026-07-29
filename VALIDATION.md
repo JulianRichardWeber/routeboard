@@ -1,0 +1,260 @@
+# Validation
+
+97 automated browser checks, 0 failures, run against a private temp-workspace
+build of `docs/`, using headless Chrome via `puppeteer`. The suite never
+builds into or touches the committed `docs/` or `route-board-offline.html` —
+see "Third pass" immediately below for why that distinction now exists and is
+tested for directly.
+
+**Headless Chrome is not Safari.** Nothing here is evidence of physical iPhone
+behaviour. See "Device-dependent" at the end, and use `DEVICE-CHECKLIST.md`
+for that.
+
+This is the third correction pass. Each pass is recorded rather than
+overwritten, because the defects found and fixed are as much evidence of what
+to trust as the passing checks are.
+
+## Third pass: a reproducibility defect in the test suite itself
+
+An independent audit of the second-pass package found that `test.mjs`'s
+service-worker update test — which deliberately edits `src/app.css` and
+rebuilds, to prove a real update propagates — rebuilt **directly into the
+committed `docs/`**, using a rebuild command that **omitted
+`--summary summary.json --provenance provenance.json`**. It restored
+`src/app.css` afterward but never restored `docs/` or
+`route-board-offline.html`. The shipped package's `docs/data.json` carried
+build hash `7f19213fbc66` (from that incomplete rebuild) instead of the
+correct `3c75a6c886ce` a clean build from the four documented inputs actually
+produces — with `summary` fields null, `osm_snapshot` empty, and
+`config_fingerprint` missing.
+
+Confirmed by direct inspection before changing anything: extracted the
+shipped zip, ran `build.py` with all four inputs into a scratch directory,
+and compared hashes and `docs/data.json` field-by-field against what shipped.
+Every specific in the report matched.
+
+**Fix.** The suite now:
+
+1. Snapshots the SHA-256 of every file in `docs/` and of
+   `route-board-offline.html` before doing anything else.
+2. Runs two independent clean builds from the four packaged inputs into
+   separate temp directories and asserts they're byte-identical — proving
+   the build itself is deterministic, independent of the test suite.
+3. Builds its OWN copy into a private `os.tmpdir()` workspace (via a single
+   `buildInto()` helper that always passes `--gpx`, `--data`, `--summary` and
+   `--provenance` — the omission can't recur silently) and serves *that* for
+   the entire run.
+4. Runs the service-worker update scenario's rebuild into that same temp
+   workspace, never `docs/`. `src/app.css` is still edited and restored (it
+   has to be — `build.py` reads its templates from the checked-in `src/`),
+   but the rebuild target is no longer production output.
+5. Re-hashes `docs/` and `route-board-offline.html` at the end and asserts
+   they match the snapshot from step 1 — the actual regression check.
+6. Deletes its temp workspace on exit.
+
+Verified independently of the suite's own self-report, in both directions:
+hashed `docs/` and the fallback before and after a full run using a separate
+script outside `test.mjs`, confirmed zero changed or added files and an
+identical fallback hash. Then rebuilt `docs/` cleanly from the four inputs —
+producing `3c75a6c886ce`, matching the determinism check — and reran the full
+suite against that corrected baseline: same result, same independent
+before/after confirmation. The `docs/` in this package is that clean build:
+9,642 features, 377 campsite candidates, all 48 OSM snapshot dates, complete
+provenance.
+
+Also fixed in this pass: five leftover `402×874` viewports (the geolocation
+mock scenarios and the service-worker test) that were missed when the iPhone
+Air dimensions were corrected in the second pass — now `420×912` throughout,
+consistent with the three viewport-labelled tests that were already correct.
+And the README/checklist wording that asserted a specific "Open in Safari"
+share-sheet path for opening the fallback HTML from Files — reworded to not
+claim a specific menu exists, since that hasn't been confirmed on iOS 27 and
+Files' options for local HTML vary by iOS version.
+
+---
+
+## What the second review found, and the fix for each
+
+| # | Finding | Verified against source | Fix |
+|---|---|---|---|
+| 1 | iPhone Air tested at 402×874, not its real 420×912 CSS viewport | `test.mjs` used 402×874 throughout | Corrected everywhere; **caught a real bug** — see below |
+| 2 | `manifest.webmanifest` said `minimal-ui` while `index.html` forced legacy full-screen standalone via `apple-mobile-web-app-capable` | Both present in source, contradicting | Removed the legacy meta tags; documented iOS 26+'s user-controlled "Open as Web App" toggle |
+| 3 | Elevation "distance-weighted" smoothing actually averaged by point count, not distance | Traced the sliding-window code; point spacing varies 5–150 m across the route | Rebuilt as a true piecewise-linear distance integral; verified to 7 significant figures against numerical integration |
+| 4 | Profile/map sync: `mouseleave` didn't distinguish "no pin" from "pin exists" | Read the handler: only touched cursor opacity | Now restores to the pin if one exists, clears the transient marker/readout if not |
+| 5 | A 4,000 m cutoff in `project()` silently returned `null`, defaulting "ahead" to km 0 | Confirmed in `RouteIndex.project()` | Cutoff removed; brute-force fallback guarantees a true-nearest result at any distance |
+| 6 | `test.mjs` hardcoded `/home/claude` paths | Confirmed at the top of the file | Rewritten to resolve Chrome via env var, a `puppeteer` install, or common OS paths; `package.json` added |
+| 7 | "Manual pin button responds" wasn't a geolocation test | Confirmed — no `navigator.geolocation` mocking existed | Added a real `navigator.geolocation` stub covering success, denial, timeout, unavailable, start/stop, accuracy |
+| 8 | Insecure-context branch warned but still called geolocation | Confirmed: no `return` before the API calls | Added the `return`; verified the API is never invoked in that branch |
+| 9 | SW update posted `SKIP_WAITING` and reloaded immediately, not waiting for the new worker to take control | Confirmed in `registerSW()` | Reload now happens on `controllerchange`; tested with a real second build, not just first install |
+| 10 | Test accepted 40px tap targets, not 44 | Confirmed the threshold in the old suite | Raised to 44; category rows rebuilt as full-width labels so the real target is the row, not the 21px checkbox |
+| 11 | Map attribution missing the OSM copyright link and OpenTopoMap's full required credit | Confirmed: plain-text `"OpenTopoMap · © OpenStreetMap contributors"` | Rebuilt all four basemaps' attribution with sourced, linked text |
+| 12 | GitHub workflow versioned only `dist/`, rollback instructions used hard reset + force push | Confirmed in the prior README | Whole project now version-controlled; publish directory is `docs/`; rollback is `git revert` only |
+| 13 | Fallback README implied Files/Quick Look was a reliable way to open the single-file board | Confirmed the wording | Reworded: Quick Look is device-dependent, "Open in Safari" from the share sheet is the reliable path, hosted Safari is primary |
+| 14 | No PNG icons, only SVG | Confirmed | Generated with PIL (no SVG rasterizer was available) at 180/192/512/32px, matching the SVG design, deployed and hashed into the build |
+
+### What the corrected tests then caught, on their own
+
+Fixing item 1 to the *real* device width surfaced an actual layout bug: at
+912 px landscape width, the CSS breakpoint (899.98 px) flipped the board into
+the permanent 360 px desktop sidebar — which would have eaten most of a 420 px
+-tall landscape screen. Raised the breakpoint to 960 px so real iPhone
+landscape widths stay on the bottom-sheet layout.
+
+Building the real geolocation mocks for item 7 exposed a race: a
+permission-denied error firing *synchronously* inside `watchPosition()` — which
+real browsers do when a site was already denied — could be silently
+overwritten by the `watchId` assignment that runs immediately after, leaving
+the UI stuck showing "watching" after an instant failure. Fixed with a
+per-attempt token that ignores the assignment when a synchronous error has
+already fired.
+
+A first version of the accuracy-aware off-route test used a naive due-north
+displacement instead of a true route-perpendicular one, producing an
+uncontrolled offset that didn't actually straddle the two tolerance bands
+being tested. Rewritten using the same perpendicular-unit-normal method as the
+route-geometry tests.
+
+---
+
+## Route geometry
+
+| check | result |
+|---|---|
+| Declared points | 69,130 |
+| Route length | exactly 1,187.147 km |
+| Distance source | authoritative array from the raw GPX, not recomputed from rounded coordinates |
+| On-route projection offset | < 1.0 m |
+| 250 m perpendicular displacement | median 250 m |
+| Projection vs brute force over all 69,130 points | max delta **0.000 m** |
+| 4.5 km / 10 km / 900 km displaced positions | all project correctly; none return null or default to km 0 |
+
+Display simplification, measured against the full track:
+
+| zoom | points | max error |
+|---|---:|---:|
+| ≥ 13 | 6,109 | 8.00 m |
+| 10–12 | 2,658 | 34.97 m |
+| < 10 | 1,007 | 139.96 m |
+
+Simplified geometry is used only for drawing. Projection, kilometre, offset
+and elevation always use all 69,130 points.
+
+## Elevation
+
+Ascent by smoothing window, computed with the corrected true-distance-weighted
+integral (piecewise-linear elevation, integrated exactly over ±window metres
+via the trapezoid rule with exact partial end segments — not a per-point
+average):
+
+| window | ascent |
+|---:|---:|
+| none | 8,238 m |
+| ±100 m | 6,879 m |
+| ±250 m | 5,458 m |
+| ±500 m | 4,392 m |
+| **±150 m (used)** | **6,294 m** |
+
+The correction changed these numbers from the first pass (e.g. ±100 m was
+6,929 m, now 6,879 m) — the old point-averaged method was biased low in dense
+stretches and high in sparse ones relative to the true distance average, by up
+to 9 m at a single dense/sparse transition, verified against a synthetic route
+with realistic point spacing.
+
+## Mobile layout
+
+Tested at the iPhone Air's real CSS viewport (420×912 portrait, 912×420
+landscape) and a smaller fallback (375×667).
+
+- sheet starts collapsed, handle opens it, no overlap with the tool column
+- map fills the viewport at all three sizes
+- smallest interactive target **≥ 44 px**, verified as a hard threshold (not
+  40), including `label.row` wrappers
+- no page errors at any size
+
+`100dvh` with a `100vh` fallback; safe-area insets on the tool column, sheet
+and scroll padding; `touch-action:none` on the profile strip.
+
+## Geolocation (mocked)
+
+All scenarios use a real `navigator.geolocation` stub, not just UI-only
+assertions:
+
+- **success** — fix requested via both `getCurrentPosition` and
+  `watchPosition`; km, accuracy and "watching" state all reflect it
+- **permission denied** — correct message, button and stop-control state reset
+  correctly even when the error fires synchronously
+- **timeout**, **unavailable** — distinct, correct messages
+- **start/stop** — `clearWatch` called, UI resets, explanatory message shown
+- **accuracy-aware off-route** — the identical 150 m true offset is flagged
+  "OFF ROUTE" at ±10 m GPS accuracy and *not* flagged at ±150 m accuracy
+- **insecure context** — warning shown, geolocation APIs never called (0 calls
+  verified), button stays unpressed
+
+## Offline and service worker
+
+| check | result |
+|---|---|
+| SW scope | `/routeboard/` |
+| Cache name | `routeboard-<12-hex build hash>`, hash includes `sw.js`'s own source |
+| Precached | shell, `app.js`, `leaflet.js`, `data.json`, CSS, manifest, icons |
+| Offline reload | route, ahead list and route length all intact, no errors |
+| Tiles cached | **no** — provider policy |
+| **Real second-build update** | banner appears from an actual rebuild (not simulated); reload happens on `controllerchange`; build hash changes; old cache is gone, exactly one cache remains |
+
+Single-file fallback opened from `file://` with every network request
+blocked: route, 9,642 points, categories and ahead list all render; no service
+worker registers; no page errors.
+
+## Links, phones, attribution
+
+- every phone link matches `tel:+?digits`; 18 features expose more than one
+  separately dialable number (the recovered secondary/mobile numbers)
+- external links carry `rel="noopener noreferrer"`
+- Apple Maps and OsmAnd handoffs present; **OsmAnd URL scheme not
+  device-tested**
+- copy-coordinates fallback present
+- no script content reaches popups
+- OSM attribution links to `openstreetmap.org/copyright` on every basemap
+- OpenTopoMap attribution includes the full required credit line: map data
+  (OSM + SRTM) and map style (OpenTopoMap, CC-BY-SA), each linked
+- CyclOSM and Esri attribution updated to their published/standard text —
+  Esri's is a static abbreviated credit; see "Known trade-offs"
+
+Money and camping classification, unchanged from the first pass and still
+correct: only `atm_confirmed` and `bank_atm_confirmed` count as confirmed cash;
+cemetery water stays `cemetery_unverified`; class labels for all five money
+states are present in the shipped bundle.
+
+---
+
+## Device-dependent — not tested here
+
+1. **Geolocation on iOS 27 beta**, in Safari and via "Open as Web App".
+   Feature-detected throughout, never version-sniffed. There are credible
+   developer reports that iOS 26.0.1 broke geolocation for *installed*
+   standalone PWAs while Safari itself kept working — that's the concrete
+   reason Safari, not installation, is the primary supported path here.
+2. **`osmandmaps://` handoff** — not verified on a device.
+3. **The "Open as Web App" toggle itself** (iOS 26+, on by default in the Add
+   to Home Screen sheet) — its interaction with this specific manifest.
+4. **Icon rendering** on the actual Home Screen / app switcher.
+5. **Real GPS accuracy and drift**, and the ambiguity hint in the field.
+6. **Safari's collapsing/expanding toolbar** against `100dvh` in practice.
+7. **VoiceOver.** Roles, labels and focus order are in place, but no
+   screen-reader pass was run.
+8. **Battery** over a real riding day.
+
+## Known trade-offs
+
+- `data.json` is 2.9 MB uncompressed, ~570 KB gzipped (GitHub Pages serves it
+  compressed). One download, then cached.
+- Esri World Imagery attribution is a static, abbreviated credit rather than
+  their dynamically-fetched per-tile source list, which would need an extra
+  network call per view to retrieve properly; documented rather than
+  implemented, since satellite is one of four basemaps and not the default.
+- POI tags are trimmed to a useful subset in the shipped bundle; the full OSM
+  tag set stays in `app-data.json`.
+- No offline basemap. OsmAnd already carries that; see the architecture
+  decision recorded earlier in this project's history.
+- The board draws simplified geometry at low zoom (up to 140 m visual error);
+  every number it reports still comes from the full 69,130-point track.

@@ -1,0 +1,57 @@
+{
+ "base": "/routeboard/",
+ "simplification": [
+  {
+   "tol_m": 8.0,
+   "points": 6109,
+   "max_error_m": 8.0
+  },
+  {
+   "tol_m": 35.0,
+   "points": 2658,
+   "max_error_m": 34.97
+  },
+  {
+   "tol_m": 140.0,
+   "points": 1007,
+   "max_error_m": 139.96
+  }
+ ],
+ "distance": {
+  "authoritative_km": 1187.147,
+  "naive_from_polyline_km": 1187.527,
+  "note": "the app uses the authoritative array, not the naive sum"
+ },
+ "elevation": {
+  "method": "true route-distance-weighted moving average: elevation is treated as piecewise-linear in cumulative route distance and integrated exactly over +/- window metres (trapezoid rule with exact partial end segments), not a per-point average; ascent is the sum of positive deltas of the smoothed series",
+  "chosen_window_m": 150,
+  "variants": [
+   {
+    "window_m": 0,
+    "ascent_m": 8238
+   },
+   {
+    "window_m": 100,
+    "ascent_m": 6879
+   },
+   {
+    "window_m": 250,
+    "ascent_m": 5458
+   },
+   {
+    "window_m": 500,
+    "ascent_m": 4392
+   }
+  ],
+  "raw_min_m": -5,
+  "raw_max_m": 556,
+  "chosen_ascent_m": 6294
+ },
+ "phone_merge": {
+  "features_corrected": 21,
+  "numbers_recovered": 23
+ },
+ "data_json_kb": 2979,
+ "build": "3c75a6c886ce",
+ "fallback_kb": 3201
+}

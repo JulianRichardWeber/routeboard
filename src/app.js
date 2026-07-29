@@ -1,0 +1,1055 @@
+/* Route Board — Greußenheim → Cherbourg
+   Analytical geometry is always the full GPX polyline. Simplified levels are
+   used for drawing only, never for projection, km, offset or elevation. */
+"use strict";
+
+(function () {
+  const $ = (s) => document.querySelector(s);
+  const $$ = (s) => Array.prototype.slice.call(document.querySelectorAll(s));
+  const body = document.body;
+  const BASE = body.dataset.base === "__BASE__" ? "./" : body.dataset.base;
+  const STANDALONE_FILE = body.dataset.standalone === "1";
+  const COARSE = window.matchMedia("(pointer: coarse)").matches;
+  const diag = { started: new Date().toISOString(), errors: [], notes: [] };
+
+  window.addEventListener("error", (e) =>
+    diag.errors.push(String(e.message).slice(0, 200)));
+
+  /* ---------------- polyline codec ---------------- */
+  function decodePoly(str, precision) {
+    const f = Math.pow(10, precision || 5);
+    const out = [];
+    let i = 0, lat = 0, lon = 0;
+    while (i < str.length) {
+      let shift = 0, result = 0, b;
+      do { b = str.charCodeAt(i++) - 63; result |= (b & 0x1f) << shift; shift += 5; }
+      while (b >= 0x20);
+      lat += (result & 1) ? ~(result >> 1) : (result >> 1);
+      shift = 0; result = 0;
+      do { b = str.charCodeAt(i++) - 63; result |= (b & 0x1f) << shift; shift += 5; }
+      while (b >= 0x20);
+      lon += (result & 1) ? ~(result >> 1) : (result >> 1);
+      out.push([lat / f, lon / f]);
+    }
+    return out;
+  }
+  function decodeInts(str) {
+    const out = []; let i = 0, cur = 0, b, shift, result;
+    while (i < str.length) {
+      shift = 0; result = 0;
+      do { b = str.charCodeAt(i++) - 63; result |= (b & 0x1f) << shift; shift += 5; }
+      while (b >= 0x20);
+      cur += (result & 1) ? ~(result >> 1) : (result >> 1);
+      out.push(cur);
+    }
+    return out;
+  }
+
+  /* ---------------- geodesy ---------------- */
+  const R = 6371008.8;
+  function hav(a, b) {
+    const p1 = a[0] * Math.PI / 180, p2 = b[0] * Math.PI / 180;
+    const dp = p2 - p1, dl = (b[1] - a[1]) * Math.PI / 180;
+    const h = Math.sin(dp / 2) ** 2 + Math.cos(p1) * Math.cos(p2) * Math.sin(dl / 2) ** 2;
+    return 2 * R * Math.asin(Math.sqrt(h));
+  }
+
+  /* Full-resolution route index: perpendicular projection with segment
+     interpolation, over every one of the GPX points. */
+  function RouteIndex(pts, cumArr) {
+    this.pts = pts;
+    const n = pts.length;
+    let cum;
+    if (cumArr && cumArr.length === n) {
+      cum = Float64Array.from(cumArr);          // authoritative, from the raw GPX
+      this.cumSource = "authoritative";
+    } else {
+      cum = new Float64Array(n);
+      for (let i = 1; i < n; i++) cum[i] = cum[i - 1] + hav(pts[i - 1], pts[i]);
+      this.cumSource = "recomputed";
+    }
+    this.cum = cum;
+    this.total = cum[n - 1];
+    this.CELL = 0.01;
+    const g = new Map();
+    for (let i = 0; i < n - 1; i++) {
+      const ka = Math.floor(pts[i][0] / this.CELL) + ":" + Math.floor(pts[i][1] / this.CELL);
+      const kb = Math.floor(pts[i + 1][0] / this.CELL) + ":" + Math.floor(pts[i + 1][1] / this.CELL);
+      if (!g.has(ka)) g.set(ka, []);
+      g.get(ka).push(i);
+      if (kb !== ka) { if (!g.has(kb)) g.set(kb, []); g.get(kb).push(i); }
+    }
+    this.grid = g;
+  }
+  /* Nearest point on the route.
+     Where the route doubles back or runs parallel to itself, several segments
+     can be almost equally close. Passing hintKm biases the choice toward the
+     rider's last known position WITHOUT trapping them: a candidate only wins on
+     the hint if it is within `slack` metres of the true nearest. The result
+     reports `ambiguous` so the UI can say so rather than pretend. */
+  RouteIndex.prototype.project = function (lat, lon, hintKm, slack) {
+    const cx = Math.floor(lat / this.CELL), cy = Math.floor(lon / this.CELL);
+    const mx = 111320 * Math.cos(lat * Math.PI / 180), my = 110540;
+    const px = lon * mx, py = lat * my;
+    const cand = [];
+    let best = Infinity;
+    // Grid search out to r=40 (~44 km radius). Candidates are never filtered by
+    // an absolute distance cutoff here -- a fixed cutoff (the previous code
+    // used 4000 m) silently returns nothing for a position further away than
+    // that, which upstream defaulted "ahead" calculations to km 0. Instead we
+    // always keep whatever is nearest within the searched rings.
+    for (const r of [1, 2, 4, 8, 16, 40]) {
+      for (let dx = -r; dx <= r; dx++) for (let dy = -r; dy <= r; dy++) {
+        const arr = this.grid.get((cx + dx) + ":" + (cy + dy));
+        if (!arr) continue;
+        for (let q = 0; q < arr.length; q++) {
+          const i = arr[q], a = this.pts[i], b = this.pts[i + 1];
+          const ax = a[1] * mx, ay = a[0] * my, bx = b[1] * mx, by = b[0] * my;
+          const ddx = bx - ax, ddy = by - ay, L2 = ddx * ddx + ddy * ddy;
+          let t = 0;
+          if (L2 > 0) t = Math.max(0, Math.min(1, ((px - ax) * ddx + (py - ay) * ddy) / L2));
+          const qx = ax + t * ddx, qy = ay + t * ddy;
+          const d = Math.hypot(px - qx, py - qy);
+          if (d < best) best = d;
+          cand.push([d, i, t]);
+        }
+      }
+      if (cand.length && best < r * this.CELL * 111000 * 0.5) break;
+    }
+    if (!cand.length) {
+      // The point is more than ~44 km from every part of the route in every
+      // direction the ring search covered (e.g. a different country). Fall
+      // back to one brute-force pass over the whole track -- O(n) on 69,130
+      // points is a few milliseconds -- so project() always returns the true
+      // nearest point rather than silently failing.
+      for (let i = 0; i < this.pts.length - 1; i++) {
+        const a = this.pts[i], b = this.pts[i + 1];
+        const ax = a[1] * mx, ay = a[0] * my, bx = b[1] * mx, by = b[0] * my;
+        const ddx = bx - ax, ddy = by - ay, L2 = ddx * ddx + ddy * ddy;
+        let t = 0;
+        if (L2 > 0) t = Math.max(0, Math.min(1, ((px - ax) * ddx + (py - ay) * ddy) / L2));
+        const qx = ax + t * ddx, qy = ay + t * ddy;
+        const d = Math.hypot(px - qx, py - qy);
+        cand.push([d, i, t]);
+      }
+    }
+    if (!cand.length) return null;   // only possible if the route has <2 points
+    const tol = Math.max(25, slack == null ? 60 : slack);
+    const near = cand.filter((c) => c[0] <= best + tol);
+    // are the close candidates in genuinely different places along the route?
+    let lo = Infinity, hi = -Infinity;
+    near.forEach((c) => { const km = this.cum[c[1]] / 1000; if (km < lo) lo = km; if (km > hi) hi = km; });
+    const ambiguous = (hi - lo) > 2;
+    let pick = cand[0];
+    for (let i = 1; i < cand.length; i++) if (cand[i][0] < pick[0]) pick = cand[i];
+    if (ambiguous && hintKm != null) {
+      let bestScore = Infinity, chosen = pick;
+      near.forEach((c) => {
+        const km = this.cum[c[1]] / 1000;
+        const s = Math.abs(km - hintKm);
+        if (s < bestScore) { bestScore = s; chosen = c; }
+      });
+      if (bestScore < 12) pick = chosen;   // plausible continuation only
+    }
+    const bi = pick[1], bt = pick[2], off = pick[0];
+    const seg = this.cum[bi + 1] - this.cum[bi];
+    const m = this.cum[bi] + bt * seg;
+    const a = this.pts[bi], b = this.pts[bi + 1];
+    return {
+      m: m, km: m / 1000, off: off, i: bi, ambiguous: ambiguous,
+      alternatives: ambiguous ? near.length : 1,
+      lat: a[0] + (b[0] - a[0]) * bt, lon: a[1] + (b[1] - a[1]) * bt
+    };
+  };
+  RouteIndex.prototype.at = function (metres) {
+    const c = this.cum, n = c.length;
+    let lo = 0, hi = n - 1;
+    metres = Math.max(0, Math.min(this.total, metres));
+    while (lo < hi - 1) { const mid = (lo + hi) >> 1; if (c[mid] <= metres) lo = mid; else hi = mid; }
+    const seg = c[lo + 1] - c[lo], t = seg > 0 ? (metres - c[lo]) / seg : 0;
+    const a = this.pts[lo], b = this.pts[lo + 1];
+    return { i: lo, lat: a[0] + (b[0] - a[0]) * t, lon: a[1] + (b[1] - a[1]) * t };
+  };
+
+  /* ---------------- state ---------------- */
+  let D = null, RI = null, ELE = null, ELES = null, SMOOTH_WIN = 150;
+  let map, routeLayers = {}, poiLayer, meMarker, meCircle, pinMarker, profMarker;
+  let me = null, meAcc = null, meSource = null, watchId = null;
+  let profPin = null, activeTab = "ahead";
+  const enabled = new Set(["camping", "water", "food", "bike"]);
+  let maxOff = 3000;
+
+  const CATCOLOR = {
+    camping: "#2A7148", shelter: "#5C8F72", water: "#1462A8", food: "#B0851A",
+    bike: "#6B4396", health: "#0E7C7B", money: "#7A756A", rail: "#4A5A6B",
+    ferry: "#B3261E", obstacle: "#B3261E"
+  };
+  const CATORDER = ["camping", "water", "food", "bike", "health", "money",
+    "ferry", "obstacle", "rail", "shelter"];
+
+  const PLAUSIBLE_TENT = ["tent_confirmed", "tent_simple", "tent_probable"];
+  const APPROACHABLE = ["open", "customers", "not_stated"];
+  const DRINKABLE = ["confirmed", "tap_potable", "spring_potable"];
+
+  function esc(s) {
+    return String(s == null ? "" : s).replace(/[&<>"']/g, (c) =>
+      ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  }
+  function safeUrl(u) {
+    const s = String(u || "").trim();
+    return /^https?:\/\//i.test(s) ? s : null;
+  }
+
+  /* ---------------- boot ---------------- */
+  function boot(data) {
+    D = data;
+    const pts = decodePoly(D.route.poly, 5);
+    ELE = decodeInts(D.route.ele);
+    RI = new RouteIndex(pts, D.route.cum ? decodeInts(D.route.cum) : null);
+    diag.cumSource = RI.cumSource;
+    diag.routePoints = pts.length;
+    diag.routeKm = +(RI.total / 1000).toFixed(3);
+    ELES = smoothAlong(ELE, RI.cum, SMOOTH_WIN);
+
+    initMap(pts);
+    initCats();
+    initTabs();
+    initPosition();
+    initProfile();
+    initInfo();
+    drawPois();
+    renderNext();
+    $("#handle-info").textContent = (RI.total / 1000).toFixed(0) + " km";
+    syncSheet();
+    registerSW();
+    // Small, read-mostly handle. Used by the automated tests and useful when
+    // diagnosing something in the field from Safari's console.
+    window.RB = {
+      map: map, index: RI, data: D, diag: diag,
+      poiLayer: function () { return poiLayer; },
+      popupHtml: popup,
+      setPosition: function (lat, lon, acc, src) { meSource = src || "manual"; setMe(lat, lon, acc); },
+      projectAt: function (lat, lon, hintKm, slack) { return RI.project(lat, lon, hintKm, slack); },
+      forceInsecure: function (v) { FORCE_INSECURE = !!v; },
+      report: buildDiag
+    };
+  }
+
+  /* True route-distance-weighted moving average, matching build.py exactly:
+     elevation is treated as piecewise-linear in distance and integrated
+     exactly over [d_i - win, d_i + win], not averaged by point count. See
+     build.py's smooth() docstring for why the point-count version was wrong. */
+  function smoothAlong(vals, cum, win) {
+    const n = vals.length;
+    if (n < 2 || win <= 0) return Float64Array.from(vals);
+    const total = cum[n - 1];
+    const I = new Float64Array(n);
+    for (let i = 1; i < n; i++) {
+      I[i] = I[i - 1] + (vals[i - 1] + vals[i]) / 2 * (cum[i] - cum[i - 1]);
+    }
+    function valueAt(s, seg) {
+      const d0 = cum[seg], d1 = cum[seg + 1];
+      if (d1 === d0) return vals[seg];
+      const t = (s - d0) / (d1 - d0);
+      return vals[seg] + (vals[seg + 1] - vals[seg]) * t;
+    }
+    const out = new Float64Array(n);
+    let lo = 0, hi = 0;
+    for (let i = 0; i < n; i++) {
+      const a = Math.max(0, cum[i] - win), b = Math.min(total, cum[i] + win);
+      if (b <= a) { out[i] = vals[i]; continue; }
+      while (lo < n - 2 && cum[lo + 1] < a) lo++;
+      while (hi < n - 2 && cum[hi + 1] < b) hi++;
+      let area;
+      if (lo === hi) {
+        const ea = valueAt(a, lo), eb = valueAt(b, lo);
+        area = (ea + eb) / 2 * (b - a);
+      } else {
+        const ea = valueAt(a, lo);
+        const startPart = (ea + vals[lo + 1]) / 2 * (cum[lo + 1] - a);
+        const middle = I[hi] - I[lo + 1];
+        const eb = valueAt(b, hi);
+        const endPart = (vals[hi] + eb) / 2 * (b - cum[hi]);
+        area = startPart + middle + endPart;
+      }
+      out[i] = area / (b - a);
+    }
+    return out;
+  }
+  function ascentOf(v) {
+    let a = 0;
+    for (let i = 1; i < v.length; i++) if (v[i] > v[i - 1]) a += v[i] - v[i - 1];
+    return a;
+  }
+
+  /* ---------------- map ---------------- */
+  const OSM_ATTR = '<a href="https://www.openstreetmap.org/copyright" '
+    + 'target="_blank" rel="noopener noreferrer">© OpenStreetMap contributors</a>';
+  const BASEMAPS = [
+    // CyclOSM: attribution text as published by the CyclOSM project (the
+    // style credit plus the standard OSM data credit, both linked).
+    ["Cycling (CyclOSM)", "https://{s}.tile-cyclosm.openstreetmap.fr/cyclosm/{z}/{x}/{y}.png",
+      { maxZoom: 20, subdomains: "abc",
+        attribution: '<a href="https://github.com/cyclosm/cyclosm-cartocss-style/releases" '
+          + 'target="_blank" rel="noopener noreferrer" title="CyclOSM - Open Bicycle render">'
+          + 'CyclOSM</a> | Map data: ' + OSM_ATTR }],
+    // OpenTopoMap: their required credit line is "Map data: (OSM+SRTM) | Map
+    // style: (OpenTopoMap, CC-BY-SA)" -- reproduced with links, not shortened.
+    ["Terrain", "https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png",
+      { maxZoom: 17, subdomains: "abc",
+        attribution: "Map data: " + OSM_ATTR + ", <a href=\"https://www.usgs.gov/centers/eros/science/usgs-eros-archive-digital-elevation-shuttle-radar-topography-mission-srtm\" "
+          + 'target="_blank" rel="noopener noreferrer">SRTM</a> | Map style: '
+          + '<a href="https://opentopomap.org" target="_blank" rel="noopener noreferrer">© OpenTopoMap</a> '
+          + '(<a href="https://creativecommons.org/licenses/by-sa/3.0/" target="_blank" '
+          + 'rel="noopener noreferrer">CC-BY-SA</a>)' }],
+    ["Standard", "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
+      { maxZoom: 19, attribution: OSM_ATTR }],
+    // Esri World Imagery: Esri's terms ask for "Esri" at minimum; full source
+    // credit is dynamic per-tile and not fetched here (see README). Their
+    // attribution page is linked so anyone checking can find the live list.
+    ["Satellite", "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+      { maxZoom: 19,
+        attribution: '<a href="https://www.esri.com/en-us/legal/terms/data-attributions" '
+          + 'target="_blank" rel="noopener noreferrer">Esri, Maxar, Earthstar Geographics, '
+          + 'and the GIS community</a>' }],
+    ["None — offline", null, {}]
+  ];
+  let baseLayer = null, tileOK = false;
+
+  function initMap(pts) {
+    map = L.map("map", { preferCanvas: true, zoomControl: !COARSE, tap: true });
+    setBase(0);
+    const L1 = decodePoly(D.route.levels[0].poly, 5);
+    const L2 = decodePoly(D.route.levels[1].poly, 5);
+    const L3 = decodePoly(D.route.levels[2].poly, 5);
+    routeLayers.halo = L.polyline(L3, { color: "#fff", weight: COARSE ? 8 : 7, opacity: .55 }).addTo(map);
+    routeLayers.line = L.polyline(L3, { color: "#D2481B", weight: COARSE ? 4.5 : 3.5, opacity: .95 }).addTo(map);
+    routeLayers.sets = [L3, L2, L1];
+    map.fitBounds(L.polyline(L1).getBounds(), { padding: [22, 22] });
+    map.on("zoomend", pickLevel);
+    pickLevel();
+
+    // bidirectional sync: tapping the route locates that point in the profile
+    routeLayers.line.on("click", (e) => {
+      const p = RI.project(e.latlng.lat, e.latlng.lng);
+      if (p) { setProfPin(p.m, "map"); showTab("profile"); }
+    });
+    map.on("contextmenu", (e) => setManual(e.latlng));
+
+    const term = RI.at(RI.total);
+    L.circleMarker([RI.pts[0][0], RI.pts[0][1]], mk("#141E1A", "#D2481B"))
+      .bindPopup("<div class='pop'><h3>Start · Greußenheim</h3><div class='meta'>km 0</div></div>").addTo(map);
+    L.circleMarker([term.lat, term.lon], mk("#141E1A", "#D2481B"))
+      .bindPopup("<div class='pop'><h3>Ferry · Cherbourg</h3><div class='meta'>km "
+        + (RI.total / 1000).toFixed(1) + "</div></div>").addTo(map);
+
+    poiLayer = L.layerGroup().addTo(map);
+    L.control.scale({ imperial: false, position: "bottomleft" }).addTo(map);
+
+    setTimeout(() => {
+      if (!tileOK && baseLayer) {
+        setBase(4);
+        banner("<b>No background map</b>Tiles did not load — you are offline, or the "
+          + "network blocked them. The route, all points, your position, the profile "
+          + "and everything ahead still work.");
+      }
+    }, 5000);
+  }
+  function mk(stroke, fill) {
+    return { radius: 7, color: stroke, weight: 2, fillColor: fill, fillOpacity: 1 };
+  }
+  function setBase(i) {
+    if (baseLayer) { map.removeLayer(baseLayer); baseLayer = null; }
+    body.classList.toggle("notiles", i === 4);
+    const [, url, opt] = BASEMAPS[i];
+    if (url) {
+      baseLayer = L.tileLayer(url, opt);
+      baseLayer.on("tileload", () => { tileOK = true; });
+      baseLayer.addTo(map);
+    }
+    diag.basemap = BASEMAPS[i][0];
+    $$("#basemaps button").forEach((b, k) =>
+      b.setAttribute("aria-current", k === i ? "true" : "false"));
+  }
+  function pickLevel() {
+    const z = map.getZoom();
+    const set = z >= 13 ? routeLayers.sets[2] : z >= 10 ? routeLayers.sets[1] : routeLayers.sets[0];
+    if (routeLayers.cur === set) return;
+    routeLayers.cur = set;
+    routeLayers.line.setLatLngs(set);
+    routeLayers.halo.setLatLngs(set);
+  }
+
+  function banner(html) {
+    const b = $("#banner");
+    b.innerHTML = html + '<button class="btn ghost" id="bx">Dismiss</button>';
+    b.hidden = false;
+    $("#bx").onclick = () => { b.hidden = true; };
+  }
+
+  /* ---------------- POIs ---------------- */
+  function visiblePois() {
+    return D.pois.filter((p) => {
+      if (!enabled.has(p.c)) return false;
+      if (p.c === "obstacle") return p.o <= 30;
+      return p.o <= maxOff;
+    });
+  }
+  function drawPois() {
+    poiLayer.clearLayers();
+    const rend = L.canvas({ padding: .4 });
+    visiblePois().forEach((p) => {
+      const m = L.circleMarker([p.y, p.x], {
+        renderer: rend, radius: COARSE ? 8 : 5,
+        color: "#141E1A", weight: 1, opacity: .5,
+        fillColor: CATCOLOR[p.c] || "#666", fillOpacity: .9
+      });
+      m.bindPopup(() => popup(p), { maxWidth: 300, autoPanPadding: [18, 70] });
+      m.addTo(poiLayer);
+    });
+    const n = visiblePois().length;
+    $("#cats-count") && ($("#cats-count").textContent = n);
+  }
+
+  function tentBadge(p) {
+    const lab = (D.classes.tent || {})[p.t];
+    if (!lab) return "";
+    const good = p.t === "tent_confirmed" || p.t === "tent_simple";
+    const bad = p.t === "tent_no" || p.t === "caravan_only";
+    return '<span class="badge ' + (good ? "ok" : bad ? "warn" : "") + '">' + esc(lab) + "</span>";
+  }
+  function availBadge(p) {
+    const lab = (D.classes.availability || {})[p.a];
+    if (!lab) return "";
+    const bad = p.a === "permission" || p.a === "closed" || p.a === "unknown_or_restricted";
+    return '<span class="badge ' + (bad ? "warn" : "") + '">' + esc(lab) + "</span>";
+  }
+  function otherBadge(p) {
+    let key = null, lab = null;
+    if (p.w) { key = "water"; lab = (D.classes.water || {})[p.w]; }
+    else if (p.m) { key = "money"; lab = (D.classes.money || {})[p.m]; }
+    else if (p.s) { key = "shelter"; lab = (D.classes.shelter || {})[p.s]; }
+    if (!lab) return "";
+    const good = (key === "water" && DRINKABLE.indexOf(p.w) >= 0)
+      || (key === "money" && D.confirmed_cash.indexOf(p.m) >= 0);
+    const bad = (key === "water" && (p.w === "not_potable" || p.w === "cemetery_unverified"))
+      || (key === "shelter" && p.s === "shelter_low");
+    return '<span class="badge ' + (good ? "ok" : bad ? "warn" : "") + '">' + esc(lab) + "</span>";
+  }
+
+  function popup(p) {
+    const title = p.n || (D.classes.category || {})[p.c] || p.c;
+    let h = '<div class="pop"><h3>' + esc(title) + "</h3>";
+    h += '<div class="meta">' + esc((D.classes.category || {})[p.c] || p.c)
+      + (p.st ? " · " + esc(p.st) : "")
+      + " · km " + p.k.toFixed(1) + " · " + p.o + " m from route (straight line)</div>";
+    h += tentBadge(p) + availBadge(p) + otherBadge(p);
+    if (p.h) h += '<div class="oh"><b>Hours</b> ' + esc(p.h) + "</div>";
+    const g = p.g || {};
+    const bits = [];
+    if (g.fee) bits.push("fee=" + g.fee);
+    if (g["capacity:tents"]) bits.push("tent pitches " + g["capacity:tents"]);
+    if (g.shower) bits.push("shower=" + g.shower);
+    if (g.toilets) bits.push("toilets=" + g.toilets);
+    if (g.drinking_water) bits.push("water=" + g.drinking_water);
+    if (g.reservation) bits.push("reservation=" + g.reservation);
+    if (g.group_only === "yes") bits.push("group only");
+    if (bits.length) h += '<div class="oh">' + esc(bits.join(" · ")) + "</div>";
+    if (g.description) h += '<div class="oh">' + esc(g.description) + "</div>";
+    if (p.e && p.e.length) h += '<div class="ev">Evidence: ' + esc(p.e.join(" · ")) + "</div>";
+    if (p.d) h += '<div class="ev">OSM ' + esc(p.ds === "osm_last_edit" ? "last edited"
+      : p.ds) + " " + esc(p.d) + "</div>";
+
+    h += '<div class="acts">';
+    (p.p || []).forEach((ph) => {
+      h += '<a href="tel:' + esc(ph.tel) + '">' + esc(ph.display) + "</a>";
+    });
+    const u = safeUrl(p.u);
+    if (u) h += '<a href="' + esc(u) + '" target="_blank" rel="noopener noreferrer">Website</a>';
+    h += '<a href="https://maps.apple.com/?ll=' + p.y + "," + p.x
+      + "&q=" + encodeURIComponent(title) + '" target="_blank" rel="noopener noreferrer">Apple Maps</a>';
+    h += '<a href="osmandmaps://?lat=' + p.y + "&lon=" + p.x + '&z=16" rel="noopener">OsmAnd</a>';
+    h += '<button type="button" data-copy="' + p.y + ", " + p.x + '">Copy coords</button>';
+    h += "</div></div>";
+    return h;
+  }
+
+  document.addEventListener("click", (e) => {
+    const b = e.target.closest("[data-copy]");
+    if (!b) return;
+    const t = b.getAttribute("data-copy");
+    const done = () => { b.textContent = "Copied"; setTimeout(() => (b.textContent = "Copy coords"), 1600); };
+    if (navigator.clipboard) navigator.clipboard.writeText(t).then(done, () => fallbackCopy(t, done));
+    else fallbackCopy(t, done);
+  });
+  function fallbackCopy(t, cb) {
+    const ta = document.createElement("textarea");
+    ta.value = t; ta.style.position = "fixed"; ta.style.opacity = "0";
+    document.body.appendChild(ta); ta.select();
+    try { document.execCommand("copy"); cb(); } catch (e) { /* ignore */ }
+    document.body.removeChild(ta);
+  }
+
+  /* ---------------- layers panel ---------------- */
+  function initCats() {
+    const wrap = $("#cats");
+    const counts = {};
+    D.pois.forEach((p) => { counts[p.c] = (counts[p.c] || 0) + 1; });
+    CATORDER.forEach((c) => {
+      if (!counts[c]) return;
+      // The whole row is a <label>: a native <label> wrapping a checkbox
+      // toggles it on a tap anywhere inside, so the effective target is the
+      // full-width 44px row even though the checkbox itself is drawn small.
+      const row = document.createElement("label");
+      row.className = "row";
+      const id = "cat-" + c;
+      row.innerHTML = '<input type="checkbox" id="' + id + '"' + (enabled.has(c) ? " checked" : "")
+        + '><span class="dot" style="background:' + CATCOLOR[c] + '"></span>'
+        + '<span>' + esc((D.classes.category || {})[c] || c) + "</span>"
+        + '<span class="c num">' + counts[c] + "</span>";
+      row.querySelector("input").addEventListener("change", (e) => {
+        if (e.target.checked) enabled.add(c); else enabled.delete(c);
+        drawPois();
+      });
+      wrap.appendChild(row);
+    });
+    const off = $("#off");
+    off.addEventListener("input", () => {
+      maxOff = +off.value;
+      $("#offv").textContent = maxOff + " m";
+      drawPois(); renderNext();
+    });
+    $("#kmgo").addEventListener("click", jumpKm);
+    $("#kmbox").addEventListener("keydown", (e) => { if (e.key === "Enter") jumpKm(); });
+    $("#t-fit").addEventListener("click", () =>
+      map.fitBounds(L.polyline(routeLayers.sets[2]).getBounds(), { padding: [22, 22] }));
+    const bm = $("#basemaps");
+    BASEMAPS.forEach(([name], i) => {
+      const b = document.createElement("button");
+      b.type = "button"; b.textContent = name;
+      b.onclick = () => { setBase(i); bm.hidden = true; $("#t-layers").setAttribute("aria-expanded", "false"); };
+      bm.appendChild(b);
+    });
+    $("#t-layers").addEventListener("click", function () {
+      const open = bm.hidden;
+      bm.hidden = !open;
+      this.setAttribute("aria-expanded", String(open));
+    });
+  }
+  function jumpKm() {
+    const v = parseFloat($("#kmbox").value);
+    if (isNaN(v)) return;
+    const p = RI.at(Math.max(0, Math.min(RI.total / 1000, v)) * 1000);
+    map.setView([p.lat, p.lon], Math.max(map.getZoom(), 13));
+    closeSheet();
+  }
+
+  /* ---------------- tabs ---------------- */
+  function initTabs() {
+    $$(".tabs button").forEach((b) =>
+      b.addEventListener("click", () => showTab(b.dataset.tab)));
+  }
+  function showTab(name) {
+    activeTab = name;
+    $$(".tabs button").forEach((b) =>
+      b.setAttribute("aria-selected", String(b.dataset.tab === name)));
+    $$(".panel").forEach((p) => { p.hidden = p.dataset.panel !== name; });
+    openSheet();
+    if (name === "profile") requestAnimationFrame(drawProfile);
+  }
+
+  /* ---------------- position ---------------- */
+  function initPosition() {
+    $("#t-loc").addEventListener("click", toggleGps);
+    $("#pos-stop").addEventListener("click", stopGps);
+    $("#t-pin").addEventListener("click", () => setManual(map.getCenter()));
+  }
+  function posMsg(text, info) {
+    const el = $("#pos-msg");
+    el.textContent = text || "";
+    el.hidden = !text;
+    el.classList.toggle("info", !!info);
+  }
+  // Test hook only: lets the browser suite exercise the insecure-context
+  // branch even though the local test server (http://127.0.0.1) is itself a
+  // spec-defined secure context and so cannot trigger it naturally.
+  let FORCE_INSECURE = false;
+
+  let gpsToken = 0;   // ignore callbacks from a watch that has since been superseded
+
+  function toggleGps() {
+    if (watchId != null) { stopGps(); return; }
+    if (!("geolocation" in navigator)) {
+      posMsg("This browser exposes no geolocation API. Use ⊕ to set a position by hand.");
+      return;
+    }
+    if (!window.isSecureContext || FORCE_INSECURE) {
+      posMsg("Location needs a secure context (https). Opening the file directly from "
+        + "Files blocks GPS on iOS. Use ⊕ to set your position by hand, or open the "
+        + "hosted https version.");
+      return;   // do not call the geolocation API at all in this branch
+    }
+    posMsg("Getting a fix…", true);
+    diag.geoRequested = new Date().toISOString();
+
+    // A permission-denied error can fire SYNCHRONOUSLY, inside the call to
+    // watchPosition() itself, if the browser already knows the answer. That
+    // happens before `watchId = navigator.geolocation.watchPosition(...)` has
+    // finished assigning -- so onGeoErr()'s own stopGps() call would act on a
+    // stale watchId and then get silently overwritten by the assignment a
+    // moment later, leaving the UI showing "watching" after an immediate
+    // failure. `cancelled` and a per-attempt token close that race.
+    const myToken = ++gpsToken;
+    let cancelled = false;
+    const guardedFix = (pos) => { if (myToken === gpsToken) onFix(pos); };
+    const guardedErr = (err) => {
+      if (myToken !== gpsToken) return;
+      cancelled = true;
+      onGeoErr(err);
+    };
+    navigator.geolocation.getCurrentPosition(guardedFix, guardedErr,
+      { enableHighAccuracy: true, timeout: 20000, maximumAge: 10000 });
+    const wid = navigator.geolocation.watchPosition(guardedFix, guardedErr,
+      { enableHighAccuracy: true, timeout: 30000, maximumAge: 5000 });
+    if (cancelled) {
+      try { navigator.geolocation.clearWatch(wid); } catch (e) { /* already gone */ }
+      return;
+    }
+    watchId = wid;
+    $("#t-loc").setAttribute("aria-pressed", "true");
+    $("#pos-stop").hidden = false;
+  }
+  function stopGps() {
+    if (watchId != null) navigator.geolocation.clearWatch(watchId);
+    watchId = null;
+    $("#t-loc").setAttribute("aria-pressed", "false");
+    $("#pos-stop").hidden = true;
+    posMsg("GPS stopped. Last position kept.", true);
+  }
+  function onFix(pos) {
+    meSource = "gps";
+    setMe(pos.coords.latitude, pos.coords.longitude, pos.coords.accuracy);
+    posMsg("", true);
+    diag.lastFixAccuracy = Math.round(pos.coords.accuracy);
+  }
+  function onGeoErr(err) {
+    diag.geoError = err.code + ":" + err.message;
+    stopGps();
+    const m = {
+      1: "Location permission denied. On iOS: Settings → Privacy & Security → Location "
+        + "Services → Safari Websites, and allow it for this site. Then tap ◎ again.",
+      2: "Position unavailable — no fix yet. Try again outdoors.",
+      3: "Timed out waiting for a fix."
+    };
+    posMsg(m[err.code] || ("Location error: " + err.message));
+  }
+  function setManual(latlng) {
+    meSource = "manual";
+    setMe(latlng.lat, latlng.lng, null);
+    posMsg("Position set by hand. Tap ◎ for live GPS.", true);
+    openSheet();
+  }
+  function setMe(lat, lon, acc) {
+    me = [lat, lon]; meAcc = acc;
+    if (!meMarker) {
+      meCircle = L.circle(me, { radius: acc || 0, color: "#1462A8", weight: 1,
+        fillColor: "#1462A8", fillOpacity: .1, interactive: false }).addTo(map);
+      meMarker = L.circleMarker(me, { radius: 9, color: "#fff", weight: 3,
+        fillColor: "#1462A8", fillOpacity: 1 }).addTo(map);
+    } else {
+      meMarker.setLatLng(me); meCircle.setLatLng(me).setRadius(acc || 0);
+    }
+    meMarker.setStyle({ fillColor: meSource === "manual" ? "#7A3FA0" : "#1462A8" });
+    meCircle.setStyle({ opacity: acc ? 1 : 0, fillOpacity: acc ? .1 : 0 });
+    renderPosition();
+    renderNext();
+    if (activeTab === "profile") drawProfile();
+  }
+  let lastKm = null;
+  function renderPosition() {
+    if (!me) return;
+    const slack = Math.max(60, (meAcc || 0) * 1.5);
+    const p = RI.project(me[0], me[1], lastKm, slack);
+    if (!p) return;
+    lastKm = p.km;
+    me.proj = p;
+    $("#pos-km").textContent = "km " + p.km.toFixed(1);
+    const acc = meAcc == null ? null : Math.round(meAcc);
+    // Accuracy-aware: only call it off-route when the offset exceeds what GPS
+    // noise could explain.
+    const tolerance = Math.max(60, (acc || 0) * 1.5);
+    let lbl;
+    if (p.off > tolerance) {
+      lbl = "OFF ROUTE — " + Math.round(p.off) + " m from the line (straight line)";
+    } else {
+      lbl = "On route · " + Math.round(p.off) + " m from the line";
+    }
+    if (meSource === "manual") lbl += " · position set by hand";
+    else if (acc != null) lbl += " · GPS ±" + acc + " m";
+    if (p.ambiguous) lbl += " · route passes here more than once — check the map";
+    $("#pos-lbl").textContent = lbl;
+    $("#handle-info").textContent = "km " + p.km.toFixed(0)
+      + " · " + (RI.total / 1000 - p.km).toFixed(0) + " to go";
+  }
+
+  /* ---------------- next ahead ---------------- */
+  const AHEAD = [
+    ["Tent pitch", (p) => p.c === "camping" && PLAUSIBLE_TENT.indexOf(p.t) >= 0
+      && APPROACHABLE.indexOf(p.a) >= 0],
+    ["Drinking water", (p) => p.c === "water" && DRINKABLE.indexOf(p.w) >= 0],
+    ["Food", (p) => p.c === "food"],
+    ["Bike shop", (p) => p.c === "bike"],
+    ["Pharmacy", (p) => p.c === "health" && p.st === "amenity=pharmacy"],
+    ["Cash", (p) => p.c === "money" && D.confirmed_cash.indexOf(p.m) >= 0],
+    ["Ferry", (p) => p.c === "ferry"],
+    ["Obstacle", (p) => p.c === "obstacle" && p.o <= 30],
+    ["Rail station", (p) => p.c === "rail"]
+  ];
+  function nextAhead(km, test, offCap) {
+    let best = null;
+    for (let i = 0; i < D.pois.length; i++) {
+      const p = D.pois[i];
+      if (p.k < km) continue;
+      if (p.o > (offCap || maxOff)) continue;
+      if (!test(p)) continue;
+      if (!best || p.k < best.k) best = p;
+      if (best && p.k > best.k + 200) break;
+    }
+    return best;
+  }
+  function renderNext() {
+    const km = me && me.proj ? me.proj.km : 0;
+    const ul = $("#ahead"); ul.innerHTML = "";
+    const list = $("#next-list"); list.innerHTML = "";
+    AHEAD.forEach(([label, test], idx) => {
+      const cap = label === "Obstacle" ? 30 : maxOff;
+      const p = nextAhead(km, test, cap);
+      const line = document.createElement("li");
+      if (p) {
+        const d = (p.k - km);
+        line.innerHTML = '<button type="button"><span>' + esc(label) + "</span>"
+          + '<span class="r num">' + d.toFixed(1) + " km"
+          + (p.o > 200 ? ' · <span class="muted">' + p.o + " m off</span>" : "")
+          + "</span></button>";
+        line.querySelector("button").onclick = () => {
+          map.setView([p.y, p.x], 15);
+          closeSheet();
+        };
+      } else {
+        line.innerHTML = "<span>" + esc(label) + '</span><span class="r muted">none ahead</span>';
+      }
+      if (idx < 4) ul.appendChild(line.cloneNode(true));
+      list.appendChild(line);
+    });
+    // rebind cloned nodes in the compact list
+    $$("#ahead button").forEach((b, i) => {
+      const [label, test] = AHEAD[i];
+      const cap = label === "Obstacle" ? 30 : maxOff;
+      const p = nextAhead(km, test, cap);
+      if (p) b.onclick = () => { map.setView([p.y, p.x], 15); closeSheet(); };
+    });
+    const rem = document.createElement("li");
+    rem.innerHTML = '<span class="muted">To Cherbourg</span><span class="r num">'
+      + (RI.total / 1000 - km).toFixed(0) + " km</span>";
+    ul.appendChild(rem);
+  }
+
+  /* ---------------- elevation profile ---------------- */
+  let profCache = null;
+  function profileSeries(w) {
+    const N = Math.min(1400, Math.max(500, Math.round(w)));
+    const step = RI.total / (N - 1);
+    const xs = new Float64Array(N), ys = new Float64Array(N);
+    let j = 0;
+    for (let i = 0; i < N; i++) {
+      const m = i * step;
+      while (j < RI.cum.length - 1 && RI.cum[j + 1] < m) j++;
+      xs[i] = m; ys[i] = ELES[Math.min(j, ELES.length - 1)];
+    }
+    return { xs, ys, N };
+  }
+  function initProfile() {
+    const strip = $("#strip");
+    const at = (clientX) => {
+      const r = strip.getBoundingClientRect();
+      const f = Math.max(0, Math.min(1, (clientX - r.left) / r.width));
+      return f * RI.total;
+    };
+    const move = (clientX, commit) => {
+      const m = at(clientX);
+      showProfAt(m);
+      const r = strip.getBoundingClientRect();
+      $("#cursor").style.left = (clientX - r.left) + "px";
+      $("#cursor").style.opacity = "1";
+      if (commit) setProfPin(m, "profile");
+    };
+    strip.addEventListener("mousemove", (e) => move(e.clientX, false));
+    strip.addEventListener("mouseleave", restoreProfDisplay);
+    strip.addEventListener("click", (e) => move(e.clientX, true));
+    strip.addEventListener("touchstart", (e) => move(e.touches[0].clientX, false), { passive: true });
+    strip.addEventListener("touchmove", (e) => { e.preventDefault(); move(e.touches[0].clientX, false); },
+      { passive: false });
+    strip.addEventListener("touchend", (e) => move(e.changedTouches[0].clientX, true));
+    strip.tabIndex = 0;
+    strip.addEventListener("keydown", (e) => {
+      const stepM = e.shiftKey ? 10000 : 1000;
+      let m = profPin != null ? profPin : 0;
+      if (e.key === "ArrowRight") m += stepM;
+      else if (e.key === "ArrowLeft") m -= stepM;
+      else return;
+      e.preventDefault();
+      setProfPin(Math.max(0, Math.min(RI.total, m)), "profile");
+    });
+    $("#prof-show").addEventListener("click", () => {
+      if (profPin == null) return;
+      const p = RI.at(profPin);
+      map.setView([p.lat, p.lon], Math.max(map.getZoom(), 13));
+      closeSheet();
+    });
+    $("#prof-clear").addEventListener("click", clearProfPin);
+    window.addEventListener("resize", () => { drawProfile(); map.invalidateSize(); syncSheet(); });
+    const asc = Math.round(ascentOf(ELES));
+    $("#prof-note").textContent =
+      "Ascent ≈ " + asc.toLocaleString("en") + " m, from all " + RI.pts.length
+      + " GPX points. Elevation is treated as piecewise-linear in distance and "
+      + "integrated over ±" + SMOOTH_WIN + " m of route (a true distance-weighted "
+      + "average, not a per-point average). Unsmoothed the same data totals "
+      + Math.round(ascentOf(ELE)).toLocaleString("en")
+      + " m; that figure is dominated by GPS-grade noise. Drag to inspect, tap to pin.";
+    diag.ascentSmoothed = asc;
+    diag.ascentRaw = Math.round(ascentOf(ELE));
+  }
+  /* Leaving the strip without a pin should not leave a stray marker on the
+     map or a stale readout behind; leaving it WITH a pin should snap the
+     display back to the pin rather than sticking wherever the pointer last
+     was. */
+  function restoreProfDisplay() {
+    const strip = $("#strip");
+    if (profPin != null) {
+      showProfAt(profPin);
+      const r = strip.getBoundingClientRect();
+      $("#cursor").style.left = (profPin / RI.total * r.width) + "px";
+      $("#cursor").style.opacity = "1";
+    } else {
+      if (profMarker) { map.removeLayer(profMarker); profMarker = null; }
+      $("#prof-read").textContent = "—";
+      $("#cursor").style.opacity = "0";
+    }
+  }
+  function showProfAt(m) {
+    const p = RI.at(m);
+    const i = p.i;
+    $("#prof-read").textContent = "km " + (m / 1000).toFixed(1) + " · "
+      + Math.round(ELES[Math.min(i, ELES.length - 1)]) + " m";
+    if (!profMarker) {
+      profMarker = L.circleMarker([p.lat, p.lon], { radius: 8, color: "#fff", weight: 3,
+        fillColor: "#D2481B", fillOpacity: 1, interactive: false }).addTo(map);
+    } else profMarker.setLatLng([p.lat, p.lon]);
+  }
+  function setProfPin(m, src) {
+    profPin = m;
+    showProfAt(m);
+    $("#prof-show").disabled = false;
+    $("#prof-clear").disabled = false;
+    drawProfile();
+    if (src === "map") showTab("profile");
+  }
+  function clearProfPin() {
+    profPin = null;
+    if (profMarker) { map.removeLayer(profMarker); profMarker = null; }
+    $("#prof-show").disabled = true;
+    $("#prof-clear").disabled = true;
+    $("#cursor").style.opacity = "0";
+    $("#prof-read").textContent = "—";
+    drawProfile();
+  }
+  function drawProfile() {
+    const cv = $("#cv"), w = cv.clientWidth, h = cv.clientHeight;
+    if (!w || !h) return;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    cv.width = w * dpr; cv.height = h * dpr;
+    const ctx = cv.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+    if (!profCache || profCache.w !== w) profCache = Object.assign(profileSeries(w), { w });
+    const { xs, ys, N } = profCache;
+    let mn = Infinity, mx = -Infinity;
+    for (let i = 0; i < N; i++) { if (ys[i] < mn) mn = ys[i]; if (ys[i] > mx) mx = ys[i]; }
+    const top = 14, axis = h - 24;
+    const X = (m) => m / RI.total * w;
+    const Y = (v) => axis - (v - mn) / ((mx - mn) || 1) * (axis - top);
+    ctx.beginPath(); ctx.moveTo(0, axis);
+    for (let i = 0; i < N; i++) ctx.lineTo(X(xs[i]), Y(ys[i]));
+    ctx.lineTo(w, axis); ctx.closePath();
+    ctx.fillStyle = "rgba(42,113,72,.16)"; ctx.fill();
+    ctx.beginPath();
+    for (let i = 0; i < N; i++) { const x = X(xs[i]), y = Y(ys[i]); i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); }
+    ctx.strokeStyle = "#2A7148"; ctx.lineWidth = 1.3; ctx.stroke();
+    ctx.strokeStyle = "#BFC9BC"; ctx.beginPath();
+    ctx.moveTo(0, axis + .5); ctx.lineTo(w, axis + .5); ctx.stroke();
+    if (me && me.proj) {
+      const x = X(me.proj.m);
+      ctx.strokeStyle = meSource === "manual" ? "#7A3FA0" : "#1462A8";
+      ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(x, top - 6); ctx.lineTo(x, axis + 6); ctx.stroke();
+    }
+    if (profPin != null) {
+      const x = X(profPin);
+      ctx.strokeStyle = "#D2481B"; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.moveTo(x, top - 6); ctx.lineTo(x, axis + 6); ctx.stroke();
+    }
+    ctx.fillStyle = "#4E5A54"; ctx.font = "10px ui-monospace,Menlo,monospace";
+    for (let k = 0; k <= RI.total / 1000; k += 200) {
+      const x = X(k * 1000);
+      ctx.fillRect(x, axis + 2, 1, 4);
+      ctx.fillText(String(k), Math.min(x + 3, w - 26), h - 6);
+    }
+    ctx.fillText(Math.round(mx) + " m", 4, top + 2);
+  }
+
+  /* ---------------- info + diagnostics ---------------- */
+  function initInfo() {
+    const p = D.provenance || {};
+    const s = D.summary || {};
+    const stamps = Object.values(p.osm_snapshot || {}).filter(Boolean).sort();
+    const dl = document.createElement("dl");
+    const add = (k, v) => {
+      const dt = document.createElement("dt"); dt.textContent = k;
+      const dd = document.createElement("dd"); dd.innerHTML = v;
+      dl.appendChild(dt); dl.appendChild(dd);
+    };
+    add("OpenStreetMap snapshot", stamps.length
+      ? esc(stamps[0].slice(0, 10)) + " to " + esc(stamps[stamps.length - 1].slice(0, 10))
+        + " (" + stamps.length + " corridor queries)"
+      : "unknown");
+    add("Bundle generated", esc((p.data_generated || "").slice(0, 19).replace("T", " ")));
+    add("Route", RI.pts.length.toLocaleString("en") + " points, "
+      + (RI.total / 1000).toFixed(3) + " km");
+    add("Route file SHA-256", '<span class="num">' + esc(String(p.gpx_sha256 || "").slice(0, 24)) + "…</span>");
+    add("Route origin", esc(p.gpx_origin || "UNRESOLVED")
+      + (p.gpx_origin_note ? '<div class="note">' + esc(p.gpx_origin_note) + "</div>" : ""));
+    add("Features", (s.features_kept || D.pois.length).toLocaleString("en"));
+    add("Distance from route", esc(D.corridor.off_m_is));
+    add("Licence", esc(D.attribution || "© OpenStreetMap contributors, ODbL 1.0"));
+    add("Freshness", "OSM data is a snapshot. Opening hours, prices and whether a "
+      + "campsite is trading can be wrong. Phone before relying on anything.");
+    $("#info").appendChild(dl);
+    $("#diag").addEventListener("click", () => {
+      const rep = buildDiag();
+      const out = $("#diagout");
+      out.hidden = false; out.textContent = rep;
+      const done = () => { $("#diag").textContent = "Copied to clipboard"; };
+      if (navigator.clipboard) navigator.clipboard.writeText(rep).then(done, () => {});
+      out.focus();
+    });
+  }
+  function buildDiag() {
+    const nav = navigator;
+    const o = {
+      when: new Date().toISOString(),
+      build: body.dataset.build, base: BASE, standaloneFile: STANDALONE_FILE,
+      href: location.href.slice(0, 120),
+      secureContext: window.isSecureContext,
+      displayMode: ["standalone", "minimal-ui", "fullscreen", "browser"]
+        .find((m) => matchMedia("(display-mode:" + m + ")").matches) || "unknown",
+      standaloneiOS: !!nav.standalone,
+      ua: nav.userAgent.slice(0, 150),
+      viewport: innerWidth + "x" + innerHeight + " dpr" + (devicePixelRatio || 1),
+      orientation: (screen.orientation || {}).type || "n/a",
+      online: nav.onLine,
+      geolocationAPI: "geolocation" in nav,
+      serviceWorkerAPI: "serviceWorker" in nav,
+      swController: !!(nav.serviceWorker && nav.serviceWorker.controller),
+      caches: typeof caches !== "undefined",
+      routePoints: RI.pts.length, routeKm: +(RI.total / 1000).toFixed(3),
+      distanceSource: RI.cumSource,
+      pois: D.pois.length,
+      basemap: diag.basemap, tilesLoaded: tileOK,
+      ascentSmoothed: diag.ascentSmoothed, ascentRaw: diag.ascentRaw,
+      lastFixAccuracy: diag.lastFixAccuracy, geoError: diag.geoError,
+      positionSource: meSource, positionKm: me && me.proj ? +me.proj.km.toFixed(3) : null,
+      positionOffM: me && me.proj ? Math.round(me.proj.off) : null,
+      errors: diag.errors.slice(0, 8)
+    };
+    return "ROUTE BOARD DIAGNOSTIC\n" + JSON.stringify(o, null, 1);
+  }
+
+  /* ---------------- sheet ---------------- */
+  const sheet = $("#sheet"), handle = $("#handle");
+  function isSheet() { return matchMedia("(max-width:959.98px)").matches; }  // keep in sync with app.css
+  function openSheet() {
+    if (!isSheet()) return;
+    sheet.dataset.open = "1"; handle.setAttribute("aria-expanded", "true");
+    requestAnimationFrame(drawProfile);
+  }
+  function closeSheet() {
+    if (!isSheet()) return;
+    sheet.dataset.open = "0"; handle.setAttribute("aria-expanded", "false");
+  }
+  function syncSheet() {
+    if (!isSheet()) { sheet.dataset.open = "1"; handle.setAttribute("aria-expanded", "true"); }
+    drawProfile();
+  }
+  handle.addEventListener("click", () =>
+    (sheet.dataset.open === "1" ? closeSheet() : openSheet()));
+  window.addEventListener("orientationchange", () =>
+    setTimeout(() => { map.invalidateSize(); syncSheet(); }, 350));
+
+  /* ---------------- service worker ---------------- */
+  function registerSW() {
+    if (STANDALONE_FILE || !("serviceWorker" in navigator)) return;
+    if (location.protocol === "file:") return;
+    let reloadRequested = false;
+    // Registered once, for the lifetime of the page: fires when a worker that
+    // called skipWaiting() actually takes control. Reloading here -- rather
+    // than immediately after posting SKIP_WAITING -- is what makes the update
+    // deterministic: the old code could reload before the new worker had
+    // actually started controlling the page, landing back on stale assets.
+    navigator.serviceWorker.addEventListener("controllerchange", () => {
+      if (reloadRequested) location.reload();
+    });
+    navigator.serviceWorker.register(BASE + "sw.js", { scope: BASE })
+      .then((reg) => {
+        diag.sw = "registered";
+        reg.addEventListener("updatefound", () => {
+          const w = reg.installing;
+          if (!w) return;
+          w.addEventListener("statechange", () => {
+            if (w.state === "installed" && navigator.serviceWorker.controller) {
+              banner("<b>Update available</b>A newer Route Board has been downloaded."
+                + ' <button class="btn" id="upd">Reload now</button>');
+              const u = document.getElementById("upd");
+              if (u) u.onclick = () => {
+                reloadRequested = true;
+                w.postMessage({ type: "SKIP_WAITING" });
+                // controllerchange fires the actual reload; this is a safety
+                // net only, in case the browser is slow to fire it.
+                setTimeout(() => { if (reloadRequested) location.reload(); }, 4000);
+              };
+            }
+          });
+        });
+      })
+      .catch((e) => { diag.sw = "failed: " + e.message; });
+    navigator.serviceWorker.addEventListener("message", (e) => {
+      if (e.data && e.data.type === "READY") diag.offlineReady = true;
+    });
+  }
+
+  /* ---------------- load ---------------- */
+  function fail(msg) {
+    document.getElementById("map").innerHTML =
+      '<div style="padding:24px;font:16px system-ui">' + esc(msg) + "</div>";
+  }
+  if (window.RB_INLINE_DATA) {
+    boot(window.RB_INLINE_DATA);
+  } else {
+    fetch(BASE + "data.json", { cache: "no-cache" })
+      .then((r) => { if (!r.ok) throw new Error("HTTP " + r.status); return r.json(); })
+      .then(boot)
+      .catch((e) => {
+        diag.errors.push("data load: " + e.message);
+        fail("Could not load route data (" + e.message + "). If this is the first "
+          + "visit you need a connection once; after that it works offline.");
+      });
+  }
+})();

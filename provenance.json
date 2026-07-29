@@ -1,0 +1,567 @@
+{
+ "tool": "routeboard_data.py",
+ "schema": "2.1",
+ "generated": "2026-07-28T20:14:55.517709+00:00",
+ "complete": true,
+ "gpx": {
+  "path": "/Users/richard.weber/AI_Projects/cherbourg/routeboard/route-full.gpx",
+  "sha256": "38dc48bf50ef2e4aef9f596aee2ea823d80d0939d57ebdf6d64096e50f6c62a0",
+  "points": 69130,
+  "elevation_points": 69130,
+  "route_km": 1187.147,
+  "origin": "UNRESOLVED",
+  "origin_note": "The file was already present in the project directory when this pipeline was written. No source file, command log or build artifact establishing how it was generated is available, so no generation method is asserted here."
+ },
+ "corridor": {
+  "wide_m": 5000,
+  "narrow_m": 30
+ },
+ "boxes": [
+  [
+   49.69839,
+   9.47791,
+   49.8602,
+   9.83959
+  ],
+  [
+   49.71498,
+   9.24315,
+   49.83569,
+   9.61702
+  ],
+  [
+   49.6546,
+   9.10299,
+   49.83388,
+   9.39285
+  ],
+  [
+   49.74341,
+   8.89185,
+   49.91976,
+   9.24213
+  ],
+  [
+   49.81863,
+   8.629,
+   49.98445,
+   9.03121
+  ],
+  [
+   49.87303,
+   8.33812,
+   49.98673,
+   8.76851
+  ],
+  [
+   49.88643,
+   8.09735,
+   50.07819,
+   8.47774
+  ],
+  [
+   49.9206,
+   7.81275,
+   50.07475,
+   8.2412
+  ],
+  [
+   49.92428,
+   7.60304,
+   50.0804,
+   7.9525
+  ],
+  [
+   49.83326,
+   7.37973,
+   50.04289,
+   7.7452
+  ],
+  [
+   49.81268,
+   7.12731,
+   49.93619,
+   7.51921
+  ],
+  [
+   49.74236,
+   6.93259,
+   49.90698,
+   7.26793
+  ],
+  [
+   49.74351,
+   6.7844,
+   49.90884,
+   7.07184
+  ],
+  [
+   49.74227,
+   6.61716,
+   49.88465,
+   6.92554
+  ],
+  [
+   49.65644,
+   6.42497,
+   49.83274,
+   6.76658
+  ],
+  [
+   49.68456,
+   6.28259,
+   49.89589,
+   6.58656
+  ],
+  [
+   49.7905,
+   6.04145,
+   49.91977,
+   6.42183
+  ],
+  [
+   49.6962,
+   5.85266,
+   49.89328,
+   6.1807
+  ],
+  [
+   49.63438,
+   5.58049,
+   49.78666,
+   5.99199
+  ],
+  [
+   49.61775,
+   5.28038,
+   49.74058,
+   5.71937
+  ],
+  [
+   49.61864,
+   5.00473,
+   49.75403,
+   5.41922
+  ],
+  [
+   49.54311,
+   4.74716,
+   49.71218,
+   5.14349
+  ],
+  [
+   49.4402,
+   4.55591,
+   49.63357,
+   4.89465
+  ],
+  [
+   49.42958,
+   4.27097,
+   49.55209,
+   4.69427
+  ],
+  [
+   49.39629,
+   4.00944,
+   49.56926,
+   4.40925
+  ],
+  [
+   49.37587,
+   3.72358,
+   49.50794,
+   4.14766
+  ],
+  [
+   49.35931,
+   3.43896,
+   49.49285,
+   3.86172
+  ],
+  [
+   49.332,
+   3.1475,
+   49.45484,
+   3.57703
+  ],
+  [
+   49.34743,
+   2.84013,
+   49.47954,
+   3.28554
+  ],
+  [
+   49.30082,
+   2.5927,
+   49.48129,
+   2.97818
+  ],
+  [
+   49.29859,
+   2.31844,
+   49.42934,
+   2.73067
+  ],
+  [
+   49.33887,
+   2.02274,
+   49.47388,
+   2.45788
+  ],
+  [
+   49.3675,
+   1.7197,
+   49.50035,
+   2.16084
+  ],
+  [
+   49.33517,
+   1.4623,
+   49.49897,
+   1.85781
+  ],
+  [
+   49.27864,
+   1.18861,
+   49.42809,
+   1.60029
+  ],
+  [
+   49.23333,
+   0.91458,
+   49.36911,
+   1.32644
+  ],
+  [
+   49.15697,
+   0.64303,
+   49.32389,
+   1.05226
+  ],
+  [
+   49.18973,
+   0.35484,
+   49.31146,
+   0.78064
+  ],
+  [
+   49.22099,
+   0.09453,
+   49.36021,
+   0.49252
+  ],
+  [
+   49.23998,
+   -0.14793,
+   49.37759,
+   0.23229
+  ],
+  [
+   49.19491,
+   -0.3436,
+   49.34568,
+   -0.0102
+  ],
+  [
+   49.23081,
+   -0.57302,
+   49.38517,
+   -0.18042
+  ],
+  [
+   49.27672,
+   -0.85679,
+   49.39047,
+   -0.4352
+  ],
+  [
+   49.27645,
+   -1.15572,
+   49.38055,
+   -0.71895
+  ],
+  [
+   49.2577,
+   -1.31474,
+   49.41017,
+   -1.01787
+  ],
+  [
+   49.31928,
+   -1.37302,
+   49.58042,
+   -1.10759
+  ],
+  [
+   49.48995,
+   -1.57121,
+   49.66604,
+   -1.23378
+  ],
+  [
+   49.57337,
+   -1.67345,
+   49.69763,
+   -1.43259
+  ]
+ ],
+ "cache": {
+  "expected": 48,
+  "valid": 0,
+  "migrated": 48,
+  "mismatch": 0,
+  "corrupt": 0,
+  "missing": 0,
+  "usable": 48,
+  "complete": true
+ },
+ "config_fingerprint": "c1c2e7da8196ca4f",
+ "selectors": [
+  {
+   "id": "campsite",
+   "category": "camping",
+   "corridor": "wide",
+   "overpass": "[\"tourism\"=\"camp_site\"]"
+  },
+  {
+   "id": "caravansite",
+   "category": "camping",
+   "corridor": "wide",
+   "overpass": "[\"tourism\"=\"caravan_site\"]"
+  },
+  {
+   "id": "wildhut",
+   "category": "shelter",
+   "corridor": "wide",
+   "overpass": "[\"tourism\"=\"wilderness_hut\"]"
+  },
+  {
+   "id": "shelter",
+   "category": "shelter",
+   "corridor": "wide",
+   "overpass": "[\"amenity\"=\"shelter\"]"
+  },
+  {
+   "id": "water_dw",
+   "category": "water",
+   "corridor": "wide",
+   "overpass": "[\"amenity\"=\"drinking_water\"]"
+  },
+  {
+   "id": "water_tap",
+   "category": "water",
+   "corridor": "wide",
+   "overpass": "[\"man_made\"=\"water_tap\"]"
+  },
+  {
+   "id": "water_point",
+   "category": "water",
+   "corridor": "wide",
+   "overpass": "[\"amenity\"=\"water_point\"]"
+  },
+  {
+   "id": "water_spring",
+   "category": "water",
+   "corridor": "wide",
+   "overpass": "[\"natural\"=\"spring\"][\"drinking_water\"=\"yes\"]"
+  },
+  {
+   "id": "cemetery",
+   "category": "water",
+   "corridor": "wide",
+   "overpass": "[\"landuse\"=\"cemetery\"]"
+  },
+  {
+   "id": "graveyard",
+   "category": "water",
+   "corridor": "wide",
+   "overpass": "[\"amenity\"=\"grave_yard\"]"
+  },
+  {
+   "id": "food_super",
+   "category": "food",
+   "corridor": "wide",
+   "overpass": "[\"shop\"=\"supermarket\"]"
+  },
+  {
+   "id": "food_conv",
+   "category": "food",
+   "corridor": "wide",
+   "overpass": "[\"shop\"=\"convenience\"]"
+  },
+  {
+   "id": "food_bakery",
+   "category": "food",
+   "corridor": "wide",
+   "overpass": "[\"shop\"=\"bakery\"]"
+  },
+  {
+   "id": "food_green",
+   "category": "food",
+   "corridor": "wide",
+   "overpass": "[\"shop\"=\"greengrocer\"]"
+  },
+  {
+   "id": "food_butch",
+   "category": "food",
+   "corridor": "wide",
+   "overpass": "[\"shop\"=\"butcher\"]"
+  },
+  {
+   "id": "food_market",
+   "category": "food",
+   "corridor": "wide",
+   "overpass": "[\"amenity\"=\"marketplace\"]"
+  },
+  {
+   "id": "bike_shop",
+   "category": "bike",
+   "corridor": "wide",
+   "overpass": "[\"shop\"=\"bicycle\"]"
+  },
+  {
+   "id": "bike_repair",
+   "category": "bike",
+   "corridor": "wide",
+   "overpass": "[\"service:bicycle:repair\"=\"yes\"]"
+  },
+  {
+   "id": "bike_stand",
+   "category": "bike",
+   "corridor": "wide",
+   "overpass": "[\"amenity\"=\"bicycle_repair_station\"]"
+  },
+  {
+   "id": "bike_air",
+   "category": "bike",
+   "corridor": "wide",
+   "overpass": "[\"amenity\"=\"compressed_air\"]"
+  },
+  {
+   "id": "pharmacy",
+   "category": "health",
+   "corridor": "wide",
+   "overpass": "[\"amenity\"=\"pharmacy\"]"
+  },
+  {
+   "id": "hospital",
+   "category": "health",
+   "corridor": "wide",
+   "overpass": "[\"amenity\"=\"hospital\"]"
+  },
+  {
+   "id": "atm",
+   "category": "money",
+   "corridor": "wide",
+   "overpass": "[\"amenity\"=\"atm\"]"
+  },
+  {
+   "id": "bank_atm",
+   "category": "money",
+   "corridor": "wide",
+   "overpass": "[\"amenity\"=\"bank\"][\"atm\"!=\"no\"]"
+  },
+  {
+   "id": "rail_station",
+   "category": "rail",
+   "corridor": "wide",
+   "overpass": "[\"railway\"=\"station\"][\"usage\"!=\"industrial\"]"
+  },
+  {
+   "id": "rail_halt",
+   "category": "rail",
+   "corridor": "wide",
+   "overpass": "[\"railway\"=\"halt\"]"
+  },
+  {
+   "id": "ferry_term",
+   "category": "ferry",
+   "corridor": "wide",
+   "overpass": "[\"amenity\"=\"ferry_terminal\"]"
+  },
+  {
+   "id": "ferry_route",
+   "category": "ferry",
+   "corridor": "wide",
+   "overpass": "[\"route\"=\"ferry\"]"
+  },
+  {
+   "id": "steps",
+   "category": "obstacle",
+   "corridor": "narrow",
+   "overpass": "[\"highway\"=\"steps\"]"
+  },
+  {
+   "id": "ford",
+   "category": "obstacle",
+   "corridor": "narrow",
+   "overpass": "[\"ford\"][\"ford\"!=\"no\"]"
+  },
+  {
+   "id": "barrier",
+   "category": "obstacle",
+   "corridor": "narrow",
+   "overpass": "[\"barrier\"~\"^(stile|kissing_gate|turnstile|full-height_turnstile|cycle_barrier)$\"]"
+  }
+ ],
+ "out_directive": "out center tags meta",
+ "endpoints": [
+  "https://overpass-api.de/api/interpreter",
+  "https://overpass.kumi.systems/api/interpreter",
+  "https://overpass.private.coffee/api/interpreter"
+ ],
+ "raw_timestamps": {
+  "bbox-01.json": "2026-07-28T16:27:01.190722+00:00",
+  "bbox-02.json": "2026-07-28T16:27:15.592204+00:00",
+  "bbox-03.json": "2026-07-28T16:27:26.585041+00:00",
+  "bbox-04.json": "2026-07-28T16:27:42.606161+00:00",
+  "bbox-05.json": "2026-07-28T18:03:28.541812+00:00",
+  "bbox-06.json": "2026-07-28T16:38:41.244907+00:00",
+  "bbox-07.json": "2026-07-28T16:39:09.198489+00:00",
+  "bbox-08.json": "2026-07-28T16:40:51.559381+00:00",
+  "bbox-09.json": "2026-07-28T16:41:06.157367+00:00",
+  "bbox-10.json": "2026-07-28T16:44:51.378403+00:00",
+  "bbox-11.json": "2026-07-28T16:45:06.195854+00:00",
+  "bbox-12.json": "2026-07-28T16:45:21.781942+00:00",
+  "bbox-13.json": "2026-07-28T16:45:32.841460+00:00",
+  "bbox-14.json": "2026-07-28T18:03:53.905301+00:00",
+  "bbox-15.json": "2026-07-28T16:56:51.732428+00:00",
+  "bbox-16.json": "2026-07-28T16:57:19.378154+00:00",
+  "bbox-17.json": "2026-07-28T17:02:06.641412+00:00",
+  "bbox-18.json": "2026-07-28T17:03:47.565359+00:00",
+  "bbox-19.json": "2026-07-28T17:05:42.680150+00:00",
+  "bbox-20.json": "2026-07-28T17:05:59.071234+00:00",
+  "bbox-21.json": "2026-07-28T17:06:12.969612+00:00",
+  "bbox-22.json": "2026-07-28T17:06:26.900531+00:00",
+  "bbox-23.json": "2026-07-28T17:08:11.420755+00:00",
+  "bbox-24.json": "2026-07-28T17:13:10.731133+00:00",
+  "bbox-25.json": "2026-07-28T17:13:36.528219+00:00",
+  "bbox-26.json": "2026-07-28T17:13:46.679921+00:00",
+  "bbox-27.json": "2026-07-28T17:17:53.204915+00:00",
+  "bbox-28.json": "2026-07-28T17:18:02.982340+00:00",
+  "bbox-29.json": "2026-07-28T17:18:23.765765+00:00",
+  "bbox-30.json": "2026-07-28T17:18:35.508640+00:00",
+  "bbox-31.json": "2026-07-28T17:18:49.417829+00:00",
+  "bbox-32.json": "2026-07-28T17:20:50.418468+00:00",
+  "bbox-33.json": "2026-07-28T17:21:01.391030+00:00",
+  "bbox-34.json": "2026-07-28T17:21:12.690996+00:00",
+  "bbox-35.json": "2026-07-28T17:21:28.883618+00:00",
+  "bbox-36.json": "2026-07-28T17:25:24.121271+00:00",
+  "bbox-37.json": "2026-07-28T17:25:34.487671+00:00",
+  "bbox-38.json": "2026-07-28T17:25:44.489032+00:00",
+  "bbox-39.json": "2026-07-28T17:25:58.810853+00:00",
+  "bbox-40.json": "2026-07-28T17:26:24.584853+00:00",
+  "bbox-41.json": "2026-07-28T17:31:57.801432+00:00",
+  "bbox-42.json": "2026-07-28T17:32:07.571670+00:00",
+  "bbox-43.json": "2026-07-28T17:32:23.825062+00:00",
+  "bbox-44.json": "2026-07-28T17:34:05.174397+00:00",
+  "bbox-45.json": "2026-07-28T17:34:15.147536+00:00",
+  "bbox-46.json": "2026-07-28T17:45:11.245597+00:00",
+  "bbox-47.json": "2026-07-28T17:45:21.513550+00:00",
+  "bbox-48.json": "2026-07-28T17:45:35.826649+00:00"
+ },
+ "max_tag_len": 4000,
+ "licence": "ODbL 1.0",
+ "attribution": "(c) OpenStreetMap contributors"
+}

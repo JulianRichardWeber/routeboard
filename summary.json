@@ -1,0 +1,151 @@
+{
+ "generated": "2026-07-28T20:14:55.517709+00:00",
+ "schema": "2.1",
+ "complete": true,
+ "config_fingerprint": "c1c2e7da8196ca4f",
+ "gpx_sha256": "38dc48bf50ef2e4aef9f596aee2ea823d80d0939d57ebdf6d64096e50f6c62a0",
+ "route_km": 1187.147,
+ "route_points": 69130,
+ "cache": {
+  "expected": 48,
+  "valid": 0,
+  "migrated": 48,
+  "mismatch": 0,
+  "corrupt": 0,
+  "missing": 0,
+  "usable": 48,
+  "complete": true
+ },
+ "cache_problems": [],
+ "fetch": {
+  "fetched": 0,
+  "cached": 0,
+  "migrated": 0,
+  "failed": 0,
+  "failed_boxes": [],
+  "note": "build-only, network not contacted"
+ },
+ "parsing": {
+  "truncated_keys": [],
+  "urls_rejected": 0,
+  "phones_rejected": 1,
+  "values_truncated": 0,
+  "files_accepted": 48,
+  "files_ignored": 0,
+  "elements_read": 37881,
+  "outside_corridor": 23392,
+  "duplicates": 4847
+ },
+ "uncategorised_samples": [],
+ "features_kept": 9642,
+ "by_category": {
+  "food": 2663,
+  "water": 1984,
+  "money": 902,
+  "shelter": 2147,
+  "obstacle": 439,
+  "health": 570,
+  "camping": 377,
+  "bike": 341,
+  "rail": 160,
+  "ferry": 59
+ },
+ "campsites": {
+  "candidates": 377,
+  "by_tent": {
+   "tent_confirmed": 132,
+   "tent_simple": 11,
+   "tent_probable": 79,
+   "tent_unknown": 0,
+   "tent_no": 66,
+   "caravan_only": 89
+  },
+  "by_availability": {
+   "open": 6,
+   "customers": 10,
+   "not_stated": 355,
+   "permission": 6,
+   "closed": 0,
+   "unknown_or_restricted": 0
+  },
+  "named": 365,
+  "with_tel": 195,
+  "with_website": 289,
+  "plausible_and_available_within_3000m": 180,
+  "plausible_but_permission_required": 5
+ },
+ "money": {
+  "total": 902,
+  "by_class": {
+   "atm_confirmed": 328,
+   "bank_atm_confirmed": 373,
+   "bank_atm_separate": 0,
+   "bank_possible_cash": 201,
+   "bank_no_atm": 0
+  },
+  "confirmed_cash": 701,
+  "note": "only atm_confirmed and bank_atm_confirmed may drive 'next ATM'; a bank with no atm tag is not an ATM"
+ },
+ "shelters": {
+  "total": 2147,
+  "by_class": {
+   "hut": 6,
+   "shelter_useful": 245,
+   "shelter_low": 1896
+  }
+ },
+ "water": {
+  "total": 1984,
+  "by_confidence": {
+   "confirmed": 238,
+   "tap_potable": 65,
+   "tap_unknown": 43,
+   "spring_potable": 25,
+   "point_uncertain": 44,
+   "cemetery_unverified": 1527,
+   "not_potable": 42
+  }
+ },
+ "sleep_gaps_over_30km": [
+  [
+   712.8,
+   787.3,
+   74.6
+  ],
+  [
+   807.2,
+   878.1,
+   71.0
+  ],
+  [
+   579.7,
+   635.2,
+   55.4
+  ],
+  [
+   254.7,
+   297.6,
+   42.9
+  ],
+  [
+   635.2,
+   674.7,
+   39.5
+  ],
+  [
+   427.2,
+   461.4,
+   34.3
+  ],
+  [
+   529.8,
+   562.4,
+   32.5
+  ],
+  [
+   101.4,
+   132.7,
+   31.3
+  ]
+ ]
+}

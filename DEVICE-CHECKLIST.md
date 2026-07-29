@@ -1,0 +1,60 @@
+# iPhone Air checklist
+
+Ten minutes. Tap **Info → Copy diagnostic report** at the end and send me the
+text.
+
+## In Safari, at the hosted https URL — do this first, it's the primary path
+
+1. Page loads, orange route drawn, bottom bar reads a kilometre figure.
+2. Drag the bottom bar up. Tabs respond. Text is readable without pinching.
+3. **Tap ◎.** Does iOS ask for permission?
+   - asked and allowed → does "km …" appear with a GPS ± figure?
+   - refused or nothing happened → note the red message text exactly
+4. Tap **Stop GPS**. Confirm the button state changes.
+5. Tap **⊕**. A purple dot should drop at the map centre and the ahead list
+   update.
+6. Profile tab: drag a finger across the profile. Does the readout track, and
+   a dot move on the map? Lift → does the pin stay and **Show on map**
+   enable? Now lift your finger off the strip entirely (not just release) —
+   does the marker stay put at the pin rather than jumping anywhere?
+7. Tap a campsite dot. Tap its phone number — does the dialler open with the
+   number intact? Tap **Website**, then **Apple Maps**, then **OsmAnd**
+   (this last one is the untested handoff — tell me exactly what happens,
+   including if nothing happens at all).
+8. Rotate to landscape and back. Anything clipped or overlapping? The board
+   should stay in the bottom-sheet layout in landscape too, not switch to a
+   sidebar.
+9. Scroll the sheet so Safari's toolbar collapses. Does the layout survive?
+
+## Offline
+
+10. Reload once with signal, then enable **Airplane Mode** and reload again.
+    Route, points, profile and ahead list should all still be there, with a
+    "No background map" notice.
+
+## Optional — "Open as Web App"
+
+iOS 26 added a per-site toggle in the Add to Home Screen sheet, on by
+default, that opens the site full-screen with no Safari address bar. It's
+separate from the older meta-tag mechanism (which this board no longer uses).
+
+11. Share → Add to Home Screen. Note whether an **"Open as Web App"** toggle
+    appears, and leave it on. Open the icon from the Home Screen.
+    **Then test ◎ again from there.**
+    If GPS works in Safari but not from the Home Screen icon, that matches a
+    known iOS 26+ issue — tell me and we'll keep Safari as the way you use it
+    day to day.
+
+## Emergency fallback — experimental, skip if you're short on time
+
+12. In Files, tap `route-board-offline.html`. It'll open some way — probably
+    a Quick Look preview first. Look for a way to open it as a full page (a
+    share icon, "Open in...", or similar); whatever your Files app actually
+    offers, since this isn't confirmed for iOS 27. Try that route if one
+    exists. Expect the route to work regardless, and GPS to be refused
+    (expected on a local file — that's not a bug to report). Confirm ⊕ still
+    works as the position fallback.
+
+    This file is a last resort for when hosting itself is unreachable, not an
+    equivalent alternative to reach for normally — **the hosted version above
+    is the one to actually rely on.**

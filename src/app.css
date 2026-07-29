@@ -1,0 +1,160 @@
+:root{
+  --paper:#E9EDE7; --paper2:#DFE5DC; --ink:#141E1A; --ink60:#4E5A54; --rule:#BFC9BC;
+  --route:#D2481B; --gps:#1462A8; --pin:#7A3FA0;
+  --camp:#2A7148; --water:#1462A8; --food:#B0851A; --bike:#6B4396; --health:#0E7C7B;
+  --money:#7A756A; --rail:#4A5A6B; --ferry:#B3261E; --obst:#B3261E; --shelter:#5C8F72;
+  --ok:#2A7148; --warn:#B3261E;
+  --sheet:58px; --tap:44px;
+}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;padding:0;height:100%;overflow:hidden;background:var(--paper);
+  color:var(--ink);-webkit-text-size-adjust:100%;
+  font:16px/1.45 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+.num{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  font-variant-numeric:tabular-nums}
+button{font:inherit;color:inherit;cursor:pointer}
+:focus-visible{outline:3px solid var(--route);outline-offset:2px;border-radius:4px}
+
+#app{position:fixed;inset:0;height:100dvh}
+@supports not (height:100dvh){#app{height:100vh}}
+#map{position:absolute;inset:0;background:var(--paper2)}
+body.notiles .leaflet-container{background:
+  repeating-linear-gradient(0deg,#E2E7DF 0 1px,transparent 1px 44px),
+  repeating-linear-gradient(90deg,#E2E7DF 0 1px,transparent 1px 44px),var(--paper)}
+
+/* ---------- tools ---------- */
+#tools{position:absolute;z-index:900;display:flex;flex-direction:column;gap:8px;
+  right:max(10px,env(safe-area-inset-right));top:max(10px,env(safe-area-inset-top))}
+.tool{width:48px;height:48px;min-width:var(--tap);min-height:var(--tap);
+  border:1px solid var(--rule);background:var(--paper);border-radius:8px;
+  display:grid;place-items:center;font-size:19px;box-shadow:0 1px 4px rgba(20,30,26,.16)}
+.tool[aria-pressed="true"]{background:var(--gps);color:#fff;border-color:var(--gps)}
+#basemaps{position:absolute;z-index:901;right:max(66px,env(safe-area-inset-right));
+  top:max(10px,env(safe-area-inset-top));background:var(--paper);border:1px solid var(--rule);
+  border-radius:8px;padding:6px;box-shadow:0 4px 16px rgba(20,30,26,.18);min-width:190px}
+#basemaps button{display:block;width:100%;text-align:left;padding:11px 12px;
+  min-height:var(--tap);border:0;background:none;border-radius:6px;font-size:15px}
+#basemaps button[aria-current="true"]{background:var(--paper2);font-weight:600}
+
+#banner{position:absolute;z-index:1200;left:50%;transform:translateX(-50%);
+  top:max(10px,env(safe-area-inset-top));width:min(430px,calc(100% - 108px));
+  background:var(--paper);border:1px solid var(--rule);border-left:4px solid var(--route);
+  padding:11px 13px;border-radius:6px;font-size:14px;box-shadow:0 6px 22px rgba(20,30,26,.18)}
+#banner b{display:block;margin-bottom:3px}
+#banner button{margin-top:8px}
+
+/* ---------- sheet ---------- */
+#sheet{position:absolute;z-index:1000;background:var(--paper);
+  display:flex;flex-direction:column;overflow:hidden;border:1px solid var(--rule)}
+@media (min-width:960px){
+  /* 960, not 900: the iPhone Air's real landscape CSS viewport is 912px wide
+     (Apple, 2025) and must still get the phone bottom-sheet layout, not the
+     permanent desktop sidebar -- a fixed 360px sidebar would eat over 80% of
+     a 420px-tall landscape screen. */
+  #sheet{left:0;top:0;bottom:0;width:360px;border-width:0 1px 0 0}
+  #handle .grip{display:none}
+  #map{left:360px}
+  #sheetbody{overflow-y:auto;flex:1}
+}
+@media (max-width:959.98px){
+  #sheet{left:0;right:0;bottom:0;border-width:1px 0 0 0;border-radius:16px 16px 0 0;
+    box-shadow:0 -6px 22px rgba(20,30,26,.15);
+    max-height:min(80dvh,80vh);transition:transform .22s ease}
+  #sheet[data-open="0"]{
+    transform:translateY(calc(100% - var(--sheet) - env(safe-area-inset-bottom,0px)))}
+  #sheetbody{overflow-y:auto;-webkit-overflow-scrolling:touch;
+    padding-bottom:calc(18px + env(safe-area-inset-bottom,0px))}
+}
+@media (max-width:959.98px) and (orientation:landscape){
+  #sheet{max-height:min(92dvh,92vh)}
+}
+#handle{position:relative;display:flex;align-items:center;gap:10px;width:100%;
+  padding:12px 16px;min-height:var(--sheet);border:0;border-bottom:1px solid var(--rule);
+  background:var(--paper);text-align:left;border-radius:16px 16px 0 0}
+#handle .grip{position:absolute;top:6px;left:50%;transform:translateX(-50%);
+  width:38px;height:4px;border-radius:2px;background:var(--rule)}
+#handle .ttl{font-weight:650;font-size:15px}
+#handle .sub{margin-left:auto;color:var(--ink60);font-size:13px;white-space:nowrap}
+
+.eyebrow{font-size:11px;font-weight:700;letter-spacing:.12em;text-transform:uppercase;
+  color:var(--ink60);margin:0 0 10px}
+.panel{padding:14px 16px;border-top:1px solid var(--rule)}
+.note{color:var(--ink60);font-size:13px;margin:14px 0 0}
+.msg{margin:8px 0 0;font-size:14px;color:var(--warn);line-height:1.4}
+.msg.info{color:var(--ink60)}
+
+/* ---------- position ---------- */
+#pos{padding:14px 16px;background:#fff;border-bottom:1px solid var(--rule)}
+.posrow{display:flex;align-items:flex-start;gap:12px}
+.kmbig{font-size:26px;font-weight:600;letter-spacing:-.02em;line-height:1.1}
+#pos .lbl{font-size:12px;color:var(--ink60);margin-top:2px}
+.ahead{list-style:none;margin:10px 0 0;padding:0}
+.ahead li{display:flex;justify-content:space-between;gap:10px;align-items:center;
+  padding:9px 0;border-top:1px dotted var(--rule);font-size:14px;min-height:var(--tap)}
+.ahead .r{text-align:right;white-space:nowrap}
+.ahead .muted{color:var(--ink60)}
+.ahead button{background:none;border:0;padding:8px 0;text-align:left;flex:1;
+  display:flex;justify-content:space-between;gap:10px;align-items:center;
+  min-height:var(--tap);font-size:14px}
+.ahead li{padding:0}
+.ahead li>span:first-child{padding:12px 0}
+
+/* ---------- tabs ---------- */
+.tabs{display:flex;gap:2px;padding:8px 10px 0;border-top:1px solid var(--rule);
+  background:var(--paper)}
+.tabs button{flex:1;padding:11px 6px;min-height:var(--tap);border:0;background:none;
+  font-size:14px;color:var(--ink60);border-bottom:2px solid transparent}
+.tabs button[aria-selected="true"]{color:var(--ink);font-weight:650;
+  border-bottom-color:var(--route)}
+
+/* ---------- controls ---------- */
+.row{display:flex;align-items:center;gap:11px;padding:7px 4px;min-height:var(--tap);
+  cursor:pointer;border-radius:6px}
+.row:active{background:var(--paper2)}
+.row input[type=checkbox]{width:21px;height:21px;margin:0;accent-color:var(--camp);flex:none;
+  pointer-events:none}
+.dot{width:11px;height:11px;border-radius:50%;flex:none}
+.row>span:not(.dot):not(.c){flex:1;font-size:15px}
+.row .c{color:var(--ink60);font-size:12.5px}
+input[type=range]{width:100%;height:32px;accent-color:var(--route)}
+.lab{display:flex;justify-content:space-between;font-size:12.5px;color:var(--ink60)}
+.jump{display:flex;gap:8px}
+.jump input{flex:1;min-width:0;padding:11px;border:1px solid var(--rule);background:#fff;
+  border-radius:6px;font-size:16px}
+.btn{padding:11px 15px;min-height:var(--tap);border:1px solid var(--ink);background:var(--ink);
+  color:var(--paper);border-radius:6px;font-size:14px}
+.btn.ghost{background:transparent;color:var(--ink)}
+.btn[disabled]{opacity:.4}
+
+/* ---------- profile ---------- */
+#strip{position:relative;height:132px;touch-action:none;border:1px solid var(--rule);
+  border-radius:6px;overflow:hidden;background:#fff}
+#strip canvas{display:block;width:100%;height:100%}
+#cursor{position:absolute;top:0;bottom:0;width:2px;background:var(--route);opacity:0}
+.profrow{display:flex;align-items:center;gap:10px;margin-top:10px;flex-wrap:wrap}
+.profrow .num{font-size:14px}
+.profbtns{margin-left:auto;display:flex;gap:8px}
+
+/* ---------- info ---------- */
+#info dl{margin:0;font-size:14px}
+#info dt{color:var(--ink60);font-size:12px;margin-top:9px}
+#info dd{margin:2px 0 0}
+#diagout{margin-top:12px;padding:10px;background:#fff;border:1px solid var(--rule);
+  border-radius:6px;font-size:11px;max-height:230px;overflow:auto;white-space:pre-wrap}
+
+/* ---------- popups ---------- */
+.leaflet-popup-content{margin:13px 15px;min-width:200px;font-size:15px;line-height:1.45}
+.pop h3{margin:0 0 2px;font-size:16px}
+.pop .meta{font-family:ui-monospace,Menlo,monospace;font-size:11.5px;color:var(--ink60)}
+.pop .badge{display:inline-block;margin:7px 6px 0 0;padding:3px 8px;border-radius:999px;
+  font-size:12px;border:1px solid var(--rule);background:var(--paper)}
+.pop .badge.ok{background:#DCEBE1;border-color:#9CC4AB}
+.pop .badge.warn{background:#F6DEDC;border-color:#D9AAA5}
+.pop .ev{font-size:12px;color:var(--ink60);margin-top:7px}
+.pop .acts{display:flex;flex-wrap:wrap;gap:8px;margin-top:11px}
+.pop .acts a,.pop .acts button{display:inline-block;padding:10px 12px;min-height:var(--tap);
+  border:1px solid var(--rule);border-radius:6px;text-decoration:none;color:var(--ink);
+  background:var(--paper);font-size:14px;line-height:1.5}
+.pop .oh{margin-top:7px;font-size:13.5px}
+.leaflet-control-attribution{font-size:10px}
+@media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
