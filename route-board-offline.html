@@ -702,6 +702,18 @@ body.notiles .leaflet-container{background:
   border:1px solid var(--rule);background:var(--paper);border-radius:8px;
   display:grid;place-items:center;font-size:19px;box-shadow:0 1px 4px rgba(20,30,26,.16)}
 .tool[aria-pressed="true"]{background:var(--gps);color:#fff;border-color:var(--gps)}
+/* location button states. aria-label carries the meaning for assistive tech;
+   these are the matching visual affordances. */
+#t-loc[data-state="acquiring"]{background:var(--gps);color:#fff;border-color:var(--gps);
+  animation:loc-pulse 1.4s ease-in-out infinite}
+#t-loc[data-state="tracking"]{background:var(--gps);color:#fff;border-color:var(--gps)}
+#t-loc[data-state="error"]{background:var(--paper);color:var(--warn);border-color:var(--warn)}
+#t-loc[data-state="held"]{background:var(--paper);color:var(--gps);
+  border-color:var(--gps);border-style:dashed}
+@keyframes loc-pulse{0%,100%{opacity:1}50%{opacity:.55}}
+@media (prefers-reduced-motion:reduce){
+  #t-loc[data-state="acquiring"]{animation:none;outline:2px dashed #fff;outline-offset:-6px}
+}
 #basemaps{position:absolute;z-index:901;right:max(66px,env(safe-area-inset-right));
   top:max(10px,env(safe-area-inset-top));background:var(--paper);border:1px solid var(--rule);
   border-radius:8px;padding:6px;box-shadow:0 4px 16px rgba(20,30,26,.18);min-width:190px}
@@ -833,7 +845,7 @@ input[type=range]{width:100%;height:32px;accent-color:var(--route)}
 @media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
 </style>
 </head>
-<body data-standalone="1" data-base="/routeboard/" data-build="3c75a6c886ce">
+<body data-standalone="1" data-base="/routeboard/" data-build="172db29cea26">
 
 <div id="app">
   <div id="map" role="application" aria-label="Route map"></div>
@@ -870,7 +882,7 @@ input[type=range]{width:100%;height:32px;accent-color:var(--route)}
           </div>
           <button class="btn ghost" id="pos-stop" hidden>Stop GPS</button>
         </div>
-        <p id="pos-msg" class="msg" hidden></p>
+        <p id="pos-msg" class="msg" role="status" aria-live="polite" hidden></p>
         <ul id="ahead" class="ahead"></ul>
       </section>
 
@@ -1171,6 +1183,9 @@ input[type=range]{width:100%;height:32px;accent-color:var(--route)}
       setPosition: function (lat, lon, acc, src) { meSource = src || "manual"; setMe(lat, lon, acc); },
       projectAt: function (lat, lon, hintKm, slack) { return RI.project(lat, lon, hintKm, slack); },
       forceInsecure: function (v) { FORCE_INSECURE = !!v; },
+      locState: function () { return locState; },
+      frameOnPosition: frameOnPosition,
+      framePadding: framePadding,
       report: buildDiag
     };
   }
@@ -1499,10 +1514,127 @@ input[type=range]{width:100%;height:32px;accent-color:var(--route)}
   }
 
   /* ---------------- position ---------------- */
+
+  const REDUCED_MOTION = window.matchMedia("(prefers-reduced-motion: reduce)");
+
+  /* Camera framing for a location fix.
+     Rather than a fixed zoom, we frame a circle around the rider whose radius
+     is driven by the reported GPS accuracy and then clamped:
+       radius = clamp(accuracy * 2.5, 250 m, 1200 m)
+     - the x2.5 leaves the accuracy circle occupying roughly 40% of the view,
+       so the rider sees themselves AND the surrounding streets/POIs
+     - the 250 m floor stops a pinpoint fix zooming so far in that nothing
+       nearby is on screen (500 m across is ~z16 on a 420px phone: individual
+       POI dots and the route are clearly separable)
+     - the 1200 m ceiling stops a cell-tower-grade fix (accuracy 500 m+) from
+       zooming out to a useless regional view, while still being honest: a
+       bigger circle genuinely means less certainty
+     Padding keeps the rider clear of the bottom sheet and the tool column,
+     both of which float over the map. */
+  const FRAME_MIN_R = 250, FRAME_MAX_R = 1200, FRAME_ACC_MULT = 2.5;
+
+  function framePadding() {
+    const mapH = map.getSize().y, mapW = map.getSize().x;
+    let bottom = 12, right = 12, top = 12;
+    const sh = document.getElementById("sheet");
+    if (sh && isSheet()) {
+      const r = sh.getBoundingClientRect();
+      // only the part of the sheet actually overlapping the map matters
+      const overlap = Math.max(0, mapH - r.top);
+      // never surrender more than 45% of the height to padding, or fitBounds
+      // gets a degenerate target box
+      bottom = Math.min(overlap + 12, Math.round(mapH * 0.45));
+    }
+    const tools = document.getElementById("tools");
+    if (tools) {
+      const tr = tools.getBoundingClientRect();
+      if (tr.width && mapW - tr.left < mapW * 0.4) right = Math.round(tr.width) + 16;
+      top = Math.round(tr.top + (isSheet() ? 0 : 0)) + 12;
+      top = Math.min(top, Math.round(mapH * 0.25));
+    }
+    return { paddingTopLeft: L.point(12, top), paddingBottomRight: L.point(right, bottom) };
+  }
+
+  /* Frame the rider. `reason` only affects how we move, not where to. */
+  function frameOnPosition(reason) {
+    if (!me) return false;
+    const acc = (meAcc == null || !isFinite(meAcc)) ? 0 : meAcc;
+    const radius = Math.max(FRAME_MIN_R, Math.min(FRAME_MAX_R, acc * FRAME_ACC_MULT));
+    const centre = L.latLng(me[0], me[1]);
+    const bounds = centre.toBounds(radius * 2);   // toBounds takes a diameter
+    const pad = framePadding();
+
+    // Decide jump vs animate. A first fix typically moves the camera from the
+    // whole-route overview -- hundreds of km and ~8 zoom levels away. Animating
+    // that is slow, disorienting and burns frames on a phone, so we cut. Small
+    // corrections (a recentre tap while already local) animate.
+    // getBoundsZoom is public API and returns the zoom fitBounds would pick.
+    // (An earlier draft used map._getBoundsCenterZoom -- private, and liable to
+    // vanish in a Leaflet upgrade.)
+    const padSum = pad.paddingTopLeft.add(pad.paddingBottomRight);
+    const targetZoom = map.getBoundsZoom(bounds, false, padSum);
+    const far = !map.getBounds().contains(centre)
+      || Math.abs(targetZoom - map.getZoom()) > 2;
+    const animate = !REDUCED_MOTION.matches && !far && reason !== "first";
+
+    map.fitBounds(bounds, Object.assign({
+      maxZoom: 17,          // never closer than this even on a perfect fix
+      animate: animate,
+      duration: animate ? 0.5 : 0
+    }, pad));
+    diag.lastFrame = { reason: reason, accuracy: Math.round(acc),
+                       radius_m: Math.round(radius), zoom: map.getZoom(),
+                       animated: animate };
+    return true;
+  }
+
   function initPosition() {
-    $("#t-loc").addEventListener("click", toggleGps);
+    $("#t-loc").addEventListener("click", onLocButton);
     $("#pos-stop").addEventListener("click", stopGps);
     $("#t-pin").addEventListener("click", () => setManual(map.getCenter()));
+    setLocState("idle");
+  }
+
+  /* Single source of truth for what the location button says and looks like.
+     Keeping this in one function is what stops the four call sites (start,
+     first fix, error, stop) from drifting into contradictory labels. */
+  const LOC_STATES = {
+    idle:      { pressed: "false", busy: "false", label: "Find my location", glyph: "◎" },
+    acquiring: { pressed: "true",  busy: "true",  label: "Acquiring your location — tap to use last known position", glyph: "◍" },
+    tracking:  { pressed: "true",  busy: "false", label: "Recentre the map on my location", glyph: "◉" },
+    error:     { pressed: "false", busy: "false", label: "Location unavailable — tap to try again", glyph: "◎" },
+    held:      { pressed: "false", busy: "false", label: "Tracking stopped — tap to start again", glyph: "◎" }
+  };
+  let locState = "idle";
+  function setLocState(name) {
+    const s = LOC_STATES[name] || LOC_STATES.idle;
+    locState = name;
+    const b = $("#t-loc");
+    b.setAttribute("aria-pressed", s.pressed);
+    b.setAttribute("aria-busy", s.busy);
+    b.setAttribute("aria-label", s.label);
+    b.dataset.state = name;
+    const g = b.querySelector("span");
+    if (g) g.textContent = s.glyph;
+    diag.locState = name;
+  }
+
+  function onLocButton() {
+    // Tracking already running: this is a RECENTRE, never a stop. Stopping is
+    // the separate "Stop GPS" control, so a one-handed mis-tap while riding
+    // cannot silently kill the watch.
+    if (watchId != null) {
+      if (me) {
+        frameOnPosition("recentre");
+        posMsg(meSource === "gps" && locState === "acquiring"
+          ? "Showing last known position while a new fix is acquired."
+          : "", true);
+      } else {
+        posMsg("Still acquiring a first fix — nothing to centre on yet.", true);
+      }
+      return;
+    }
+    startGps();
   }
   function posMsg(text, info) {
     const el = $("#pos-msg");
@@ -1517,19 +1649,24 @@ input[type=range]{width:100%;height:32px;accent-color:var(--route)}
 
   let gpsToken = 0;   // ignore callbacks from a watch that has since been superseded
 
-  function toggleGps() {
-    if (watchId != null) { stopGps(); return; }
+  function startGps() {
+    if (watchId != null) return;
     if (!("geolocation" in navigator)) {
+      setLocState("error");
       posMsg("This browser exposes no geolocation API. Use ⊕ to set a position by hand.");
       return;
     }
     if (!window.isSecureContext || FORCE_INSECURE) {
+      setLocState("error");
       posMsg("Location needs a secure context (https). Opening the file directly from "
         + "Files blocks GPS on iOS. Use ⊕ to set your position by hand, or open the "
         + "hosted https version.");
       return;   // do not call the geolocation API at all in this branch
     }
-    posMsg("Getting a fix…", true);
+    setLocState("acquiring");
+    firstFixDone = false;
+    posMsg(me ? "Acquiring a fix — the marker still shows your last known position."
+              : "Getting a fix…", true);
     diag.geoRequested = new Date().toISOString();
 
     // A permission-denied error can fire SYNCHRONOUSLY, inside the call to
@@ -1539,6 +1676,15 @@ input[type=range]{width:100%;height:32px;accent-color:var(--route)}
     // stale watchId and then get silently overwritten by the assignment a
     // moment later, leaving the UI showing "watching" after an immediate
     // failure. `cancelled` and a per-attempt token close that race.
+    // ONE request, not two. watchPosition() already delivers an initial
+    // position as soon as one is available -- with maximumAge it will hand
+    // back a recent cached fix immediately, which is the only thing the extra
+    // getCurrentPosition() was buying. Running both created two independent
+    // callback lifecycles over one piece of UI state, and clearWatch() cancels
+    // only the watch: a pending one-shot could still fire after Stop GPS
+    // (resuming "tracking" and moving the camera) or deliver a stale error
+    // that tore down a healthy watch. Collapsing to a single lifecycle removes
+    // that entire class of race rather than papering over it.
     const myToken = ++gpsToken;
     let cancelled = false;
     const guardedFix = (pos) => { if (myToken === gpsToken) onFix(pos); };
@@ -1547,34 +1693,64 @@ input[type=range]{width:100%;height:32px;accent-color:var(--route)}
       cancelled = true;
       onGeoErr(err);
     };
-    navigator.geolocation.getCurrentPosition(guardedFix, guardedErr,
-      { enableHighAccuracy: true, timeout: 20000, maximumAge: 10000 });
     const wid = navigator.geolocation.watchPosition(guardedFix, guardedErr,
-      { enableHighAccuracy: true, timeout: 30000, maximumAge: 5000 });
+      { enableHighAccuracy: true, timeout: 20000, maximumAge: 10000 });
     if (cancelled) {
       try { navigator.geolocation.clearWatch(wid); } catch (e) { /* already gone */ }
       return;
     }
     watchId = wid;
-    $("#t-loc").setAttribute("aria-pressed", "true");
+    // Do NOT unconditionally re-assert "acquiring" here. A fix can be
+    // delivered synchronously from inside watchPosition()/getCurrentPosition()
+    // -- a cached position, or any implementation that does not queue the
+    // callback -- in which case onFix() has already advanced the state to
+    // "tracking" and framed the camera. Overwriting it would leave the button
+    // pulsing "acquiring" forever while tracking was in fact live. Same shape
+    // as the synchronous-error race guarded above.
+    if (locState !== "tracking" && locState !== "error") setLocState("acquiring");
     $("#pos-stop").hidden = false;
   }
   function stopGps() {
+    // Invalidate the attempt BEFORE clearing the watch. Bumping gpsToken makes
+    // every guarded callback belonging to this attempt a no-op, so anything
+    // already queued by the platform -- or any request clearWatch() does not
+    // cancel -- can no longer touch the UI, the camera or the retained fix.
+    gpsToken++;
     if (watchId != null) navigator.geolocation.clearWatch(watchId);
     watchId = null;
-    $("#t-loc").setAttribute("aria-pressed", "false");
+    firstFixDone = false;
     $("#pos-stop").hidden = true;
-    posMsg("GPS stopped. Last position kept.", true);
+    // "held" rather than "idle" when a fix is already on screen: the marker and
+    // every ahead-calculation remain valid and the label has to say so.
+    setLocState(me ? "held" : "idle");
+    posMsg(me ? "GPS stopped. Last known position kept — ahead distances still use it."
+              : "GPS stopped.", true);
   }
+
+  let firstFixDone = false;
   function onFix(pos) {
     meSource = "gps";
+    const first = !firstFixDone;
     setMe(pos.coords.latitude, pos.coords.longitude, pos.coords.accuracy);
-    posMsg("", true);
     diag.lastFixAccuracy = Math.round(pos.coords.accuracy);
+    if (first) {
+      // Move the camera ONCE, on the first valid fix of this watch. Every
+      // later update repaints the marker only, so panning and inspecting the
+      // area is never fought by the map. Recentring afterwards is an explicit
+      // tap on the location button.
+      firstFixDone = true;
+      frameOnPosition("first");
+    }
+    setLocState("tracking");
+    posMsg("", true);
   }
   function onGeoErr(err) {
     diag.geoError = err.code + ":" + err.message;
     stopGps();
+    // A failed request must never invent a position: no camera move, no
+    // synthetic coordinates, no km 0. Any previously known fix stays exactly
+    // as it was.
+    setLocState("error");
     const m = {
       1: "Location permission denied. On iOS: Settings → Privacy & Security → Location "
         + "Services → Safari Websites, and allow it for this site. Then tap ◎ again.",

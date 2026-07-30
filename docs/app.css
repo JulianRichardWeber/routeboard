@@ -29,6 +29,18 @@ body.notiles .leaflet-container{background:
   border:1px solid var(--rule);background:var(--paper);border-radius:8px;
   display:grid;place-items:center;font-size:19px;box-shadow:0 1px 4px rgba(20,30,26,.16)}
 .tool[aria-pressed="true"]{background:var(--gps);color:#fff;border-color:var(--gps)}
+/* location button states. aria-label carries the meaning for assistive tech;
+   these are the matching visual affordances. */
+#t-loc[data-state="acquiring"]{background:var(--gps);color:#fff;border-color:var(--gps);
+  animation:loc-pulse 1.4s ease-in-out infinite}
+#t-loc[data-state="tracking"]{background:var(--gps);color:#fff;border-color:var(--gps)}
+#t-loc[data-state="error"]{background:var(--paper);color:var(--warn);border-color:var(--warn)}
+#t-loc[data-state="held"]{background:var(--paper);color:var(--gps);
+  border-color:var(--gps);border-style:dashed}
+@keyframes loc-pulse{0%,100%{opacity:1}50%{opacity:.55}}
+@media (prefers-reduced-motion:reduce){
+  #t-loc[data-state="acquiring"]{animation:none;outline:2px dashed #fff;outline-offset:-6px}
+}
 #basemaps{position:absolute;z-index:901;right:max(66px,env(safe-area-inset-right));
   top:max(10px,env(safe-area-inset-top));background:var(--paper);border:1px solid var(--rule);
   border-radius:8px;padding:6px;box-shadow:0 4px 16px rgba(20,30,26,.18);min-width:190px}

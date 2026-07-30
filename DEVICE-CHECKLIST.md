@@ -8,9 +8,19 @@ text.
 1. Page loads, orange route drawn, bottom bar reads a kilometre figure.
 2. Drag the bottom bar up. Tabs respond. Text is readable without pinching.
 3. **Tap ◎.** Does iOS ask for permission?
-   - asked and allowed → does "km …" appear with a GPS ± figure?
-   - refused or nothing happened → note the red message text exactly
-4. Tap **Stop GPS**. Confirm the button state changes.
+   - asked and allowed → does "km …" appear with a GPS ± figure, **and does
+     the map jump to you** at a zoom where you can see the route and nearby
+     dots? (This is the new behaviour — report the zoom if it feels wrong.)
+   - refused or nothing happened → note the red message text exactly, and
+     confirm the map did **not** move anywhere
+3a. **Pan away** deliberately while tracking, then wait for a few GPS updates.
+    The map must stay where you put it — report immediately if it snaps back.
+3b. **Tap ◎ again.** It must recentre on you and must **not** stop tracking
+    (Stop GPS should still be visible).
+3c. If you can, test somewhere with poor signal (indoors, dense trees). With a
+    large ± figure the view should be **wider**, not tighter.
+4. Tap **Stop GPS**. Confirm the button changes to a dashed outline, the
+   message says the last position is kept, and ahead distances still work.
 5. Tap **⊕**. A purple dot should drop at the map centre and the ahead list
    update.
 6. Profile tab: drag a finger across the profile. Does the readout track, and

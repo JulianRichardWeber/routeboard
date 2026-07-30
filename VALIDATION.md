@@ -1,6 +1,6 @@
 # Validation
 
-97 automated browser checks, 0 failures, run against a private temp-workspace
+162 automated browser checks, 0 failures, run against a private temp-workspace
 build of `docs/`, using headless Chrome via `puppeteer`. The suite never
 builds into or touches the committed `docs/` or `route-board-offline.html` —
 see "Third pass" immediately below for why that distinction now exists and is
@@ -9,6 +9,40 @@ tested for directly.
 **Headless Chrome is not Safari.** Nothing here is evidence of physical iPhone
 behaviour. See "Device-dependent" at the end, and use `DEVICE-CHECKLIST.md`
 for that.
+
+## Fourth pass: location camera behaviour + a second artifact leak
+
+**Reported symptom, root cause found.** `setMe()` placed the marker, sized the
+accuracy circle and updated every text field but contained **no camera call at
+all** — there was no `setView`/`fitBounds` on a fix anywhere in `app.js`. The
+map simply stayed on the boot whole-route overview, so the marker appeared
+~1,000 km "away" at overview zoom. Also confirmed: `toggleGps()` stopped
+tracking when tapped while active, contradicting the requested recentre.
+
+**Second artifact leak, confirmed empirically.** `build.py` wrote
+`build-report.json` to its own directory regardless of `--out`, so every
+temp-workspace build in the suite rewrote the committed report. Reproduced by
+running the exact test scenario: the repo file changed from build
+`3c75a6c886ce` to `6679085f1748` and `git status` went dirty. Fixed with a
+`--report` flag (default unchanged); the suite now points it at temp.
+
+The narrow "docs/ and fallback" check could not have caught this, so it was
+replaced with a **whole-repository byte-identity check**. Proven to work by
+negative test: reintroducing the leak makes it fail with
+`changed=[build-report.json]`, and removing it makes it pass.
+
+**A bug my own new tests caught.** `startGps()` re-asserted
+`setLocState("acquiring")` *after* calling `watchPosition()`. When a fix
+arrives synchronously (a cached position, or any implementation that does not
+queue the callback) `onFix()` had already advanced to `tracking` and framed the
+camera — and the tail overwrote it, leaving the button pulsing "acquiring"
+forever while tracking was actually live. Same shape as the synchronous-*error*
+race fixed in the second pass. Guarded.
+
+**Adversarial probes**, all passing: a late watch error after a good fix keeps
+the last valid km and does not move the camera; triple-tapping while acquiring
+starts exactly one watch; recentring with no fix yet moves nothing, invents no
+km, and says so; restarting after Stop correctly re-frames as a new first fix.
 
 This is the third correction pass. Each pass is recorded rather than
 overwritten, because the defects found and fixed are as much evidence of what
@@ -179,8 +213,7 @@ and scroll padding; `touch-action:none` on the profile strip.
 All scenarios use a real `navigator.geolocation` stub, not just UI-only
 assertions:
 
-- **success** — fix requested via both `getCurrentPosition` and
-  `watchPosition`; km, accuracy and "watching" state all reflect it
+- **success** — fix requested through `watchPosition`, which also supplies the initial fix; km, accuracy and "watching" state all reflect it
 - **permission denied** — correct message, button and stop-control state reset
   correctly even when the error fires synchronously
 - **timeout**, **unavailable** — distinct, correct messages

@@ -365,6 +365,10 @@ def main():
     ap.add_argument("--provenance")
     ap.add_argument("--base", default="/", help="GitHub Pages base path, e.g. /routeboard/")
     ap.add_argument("--out", default=os.path.join(HERE, "dist"))
+    ap.add_argument("--report", default=None,
+                    help="where to write build-report.json (default: alongside "
+                         "build.py). Tests point this at a temp path so a test "
+                         "run cannot rewrite the committed report.")
     args = ap.parse_args()
 
     base = args.base if args.base.endswith("/") else args.base + "/"
@@ -560,7 +564,11 @@ def main():
     print("  fallback %.0f KB" % (os.path.getsize(fb) / 1024))
     report["fallback_kb"] = round(os.path.getsize(fb) / 1024)
 
-    with open(os.path.join(HERE, "build-report.json"), "w", encoding="utf-8") as f:
+    report_path = args.report or os.path.join(HERE, "build-report.json")
+    report_dir = os.path.dirname(os.path.abspath(report_path))
+    if report_dir:
+        os.makedirs(report_dir, exist_ok=True)
+    with open(report_path, "w", encoding="utf-8") as f:
         json.dump(report, f, indent=1, ensure_ascii=False)
     print("\nbuild %s -> %s" % (buildhash, args.out))
 
