@@ -36,6 +36,17 @@ text.
    sidebar.
 9. Scroll the sheet so Safari's toolbar collapses. Does the layout survive?
 
+## Markers, legend and notices
+
+7a. Open **Info → Legend**. Every toolbar icon and every marker style should be
+    listed. Compare a few dots on the map against it — a solid green dot is a
+    confirmed tent pitch, a hollow one is not usable, a small dotted blue ring
+    is a cemetery where a tap is *not* confirmed.
+7b. With no position set, open **Ahead**. It must say the distances are from
+    route start. Tap ⊕ or ◎ — that note must disappear.
+7c. Hover is not available on iPhone; confirm the legend covers everything you
+    would otherwise want a tooltip for. If anything is unclear, tell me which.
+
 ## Offline
 
 10. Reload once with signal, then enable **Airplane Mode** and reload again.

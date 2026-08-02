@@ -187,6 +187,134 @@
   const CATORDER = ["camping", "water", "food", "bike", "health", "money",
     "ferry", "obstacle", "rail", "shelter"];
 
+  /* ------------------------------------------------------------------
+     MARKER STYLE -- single source of truth.
+
+     One pure function maps a POI record to a visual style. The map
+     renderer and the Info legend both call it, so the legend cannot drift
+     from what is actually drawn. Classification logic lives here and
+     nowhere else.
+
+     Colour is never the only cue. Every distinction is also carried by at
+     least one of: fill (solid / part / hollow), radius, stroke weight or
+     dash pattern -- so the ladder survives greyscale and colour-vision
+     deficiency.
+
+       fill    1 solid   = trust it
+               .35 part  = probable
+               0 hollow  = do not rely on it
+       dash    solid ring = stated
+               dashed     = unsuitable / uncertain
+               dotted     = unverified
+       stroke  ink    = normal
+               amber  = permission required
+               red    = explicitly unavailable / unsafe
+     ------------------------------------------------------------------ */
+  const INK = "#141E1A", AMBER = "#B0851A", WARN = "#B3261E", MUTED = "#7A756A";
+
+  // base = the category identity colour, preserved from the existing design
+  const STYLE_RULES = {
+    camping: {
+      tent_confirmed: { fill: 0.95, r: 1.00, weight: 1.0, stroke: INK, dash: null,
+                        label: "Tent confirmed" },
+      tent_simple:    { fill: 0.95, r: 1.00, weight: 2.6, stroke: INK, dash: null,
+                        label: "Simple / nature pitch" },
+      tent_probable:  { fill: 0.35, r: 0.92, weight: 2.0, stroke: INK, dash: null,
+                        label: "Probably tent-friendly" },
+      tent_unknown:   { fill: 0.20, r: 0.85, weight: 1.6, stroke: MUTED, dash: "4,3",
+                        label: "Tent status unknown" },
+      tent_no:        { fill: 0.00, r: 0.78, weight: 1.6, stroke: MUTED, dash: "4,3",
+                        label: "Not tent-compatible" },
+      caravan_only:   { fill: 0.00, r: 0.78, weight: 1.6, stroke: MUTED, dash: "1,3",
+                        label: "Caravan / motorhome only" }
+    },
+    water: {
+      confirmed:           { fill: 0.95, r: 1.00, weight: 1.0, stroke: INK, dash: null,
+                             label: "Confirmed drinking water" },
+      tap_potable:         { fill: 0.95, r: 0.95, weight: 2.6, stroke: INK, dash: null,
+                             label: "Tap, stated potable" },
+      spring_potable:      { fill: 0.95, r: 0.88, weight: 2.6, stroke: INK, dash: "3,2",
+                             label: "Spring, tagged drinking water" },
+      tap_unknown:         { fill: 0.18, r: 0.85, weight: 2.0, stroke: MUTED, dash: null,
+                             label: "Tap, potability unknown" },
+      point_uncertain:     { fill: 0.18, r: 0.85, weight: 2.0, stroke: MUTED, dash: "4,3",
+                             label: "Water point, uncertain" },
+      cemetery_unverified: { fill: 0.00, r: 0.55, weight: 1.0, stroke: MUTED, dash: "1,3",
+                             label: "Cemetery — tap NOT confirmed" },
+      not_potable:         { fill: 0.00, r: 0.92, weight: 2.6, stroke: WARN, dash: "4,3",
+                             label: "NOT drinking water" }
+    }
+  };
+  // availability overrides the STROKE only, so tent suitability stays readable
+  // in the fill at the same time
+  const AVAIL_OVERRIDE = {
+    permission:            { stroke: AMBER, weight: 2.8, dash: null,
+                             label: "Permission required" },
+    closed:                { stroke: WARN,  weight: 2.8, dash: "4,3",
+                             label: "Closed / access denied" },
+    unknown_or_restricted: { stroke: WARN,  weight: 2.4, dash: "1,3",
+                             label: "Access unclear — check" }
+  };
+  const DEFAULT_STYLE = { fill: 0.9, r: 1.0, weight: 1.0, stroke: INK, dash: null,
+                          label: null };
+
+  /* Returns a plain style descriptor. Never throws; unknown or missing
+     classifications fall back to the plain category dot. */
+  function markerStyle(p) {
+    const base = (CATCOLOR && CATCOLOR[p && p.c]) || "#666";
+    const rules = STYLE_RULES[p && p.c];
+    let cls = null;
+    if (rules) {
+      if (p.c === "camping") cls = p.t;
+      else if (p.c === "water") cls = p.w;
+    }
+    const r0 = (rules && cls && rules[cls]) || DEFAULT_STYLE;
+    const st = { fill: r0.fill, r: r0.r, weight: r0.weight, stroke: r0.stroke,
+                 dash: r0.dash, base: base, cls: cls || null,
+                 clsLabel: r0.label || null, availLabel: null };
+    // availability override applies to campsites (and shelters, same field)
+    if (p && (p.c === "camping" || p.c === "shelter")) {
+      const ov = AVAIL_OVERRIDE[p.a];
+      if (ov) {
+        st.stroke = ov.stroke;
+        st.weight = ov.weight;
+        if (ov.dash !== null) st.dash = ov.dash;
+        st.availLabel = ov.label;
+      }
+    }
+    return st;
+  }
+
+  /* Style -> Leaflet circleMarker options. baseRadius differs by pointer type. */
+  function leafletStyle(p, baseRadius) {
+    const st = markerStyle(p);
+    return {
+      radius: Math.max(3, baseRadius * st.r),
+      color: st.stroke,
+      weight: st.weight,
+      opacity: 0.9,
+      dashArray: st.dash,
+      fillColor: st.base,
+      fillOpacity: st.fill
+    };
+  }
+
+  /* Same style rendered as a standalone SVG swatch, for the Info legend.
+     Generated from markerStyle() so the legend cannot drift from the map. */
+  function styleSwatch(p, px) {
+    const size = px || 26;
+    const st = markerStyle(p);
+    const R = Math.max(3, (size / 2 - 4) * st.r);
+    const c = size / 2;
+    return '<svg width="' + size + '" height="' + size + '" viewBox="0 0 ' + size + ' '
+      + size + '" aria-hidden="true" focusable="false">'
+      + '<circle cx="' + c + '" cy="' + c + '" r="' + R.toFixed(1) + '" '
+      + 'fill="' + st.base + '" fill-opacity="' + st.fill + '" '
+      + 'stroke="' + st.stroke + '" stroke-width="' + st.weight + '" '
+      + (st.dash ? 'stroke-dasharray="' + st.dash + '" ' : '')
+      + 'stroke-opacity="0.9" /></svg>';
+  }
+
   const PLAUSIBLE_TENT = ["tent_confirmed", "tent_simple", "tent_probable"];
   const APPROACHABLE = ["open", "customers", "not_stated"];
   const DRINKABLE = ["confirmed", "tap_potable", "spring_potable"];
@@ -216,6 +344,7 @@
     initTabs();
     initPosition();
     initProfile();
+    initLegend();
     initInfo();
     drawPois();
     renderNext();
@@ -232,6 +361,21 @@
       projectAt: function (lat, lon, hintKm, slack) { return RI.project(lat, lon, hintKm, slack); },
       forceInsecure: function (v) { FORCE_INSECURE = !!v; },
       locState: function () { return locState; },
+      // READ-ONLY. banner() itself is deliberately NOT exposed: a publicly
+      // callable UI-mutation hook has no diagnostic value and would let any
+      // script overwrite a live update prompt. Tests drive notifications
+      // through production call paths in an instrumented temporary build.
+      bannerState: function () {
+        const b = document.getElementById("banner");
+        return { kind: bannerKind, visible: !!(b && !b.hidden),
+                 hasUpdateControl: !!document.getElementById("upd"),
+                 pending: bannerPending ? bannerPending.kind : null,
+                 suppressed: diag.bannerSuppressed || 0 };
+      },
+      markerStyle: markerStyle,
+      leafletStyle: leafletStyle,
+      styleSwatch: styleSwatch,
+      legendSamples: function () { return LEGEND_MARKERS; },
       frameOnPosition: frameOnPosition,
       framePadding: framePadding,
       report: buildDiag
@@ -354,7 +498,7 @@
         setBase(4);
         banner("<b>No background map</b>Tiles did not load — you are offline, or the "
           + "network blocked them. The route, all points, your position, the profile "
-          + "and everything ahead still work.");
+          + "and everything ahead still work.", "info");
       }
     }, 5000);
   }
@@ -383,11 +527,52 @@
     routeLayers.halo.setLatLngs(set);
   }
 
-  function banner(html) {
+  /* Notification priority.
+     Both the "No background map" notice (5s timer) and the "Update available"
+     prompt write to #banner. Reproduced: when the update prompt is showing and
+     the no-map timer then fires, innerHTML is overwritten and the #upd control
+     -- with its click handler -- is destroyed. The user cannot apply the update
+     except by reloading manually.
+
+     Minimal rule: "update" outranks "info". A low-priority notice never
+     overwrites an active update prompt; it is held instead, and shown once the
+     higher-priority notice is dismissed -- so the offline explanation is not
+     lost, merely deferred. At most ONE pending notice is retained (the most
+     recent), deliberately: a queue would be a notification framework, and the
+     only two producers in this application are these two. */
+  const BANNER_RANK = { info: 0, update: 10 };
+  let bannerKind = null;
+  let bannerPending = null;   // { html, kind } -- at most one, most recent wins
+
+  function renderBanner(html, kind) {
     const b = $("#banner");
+    bannerKind = kind;
     b.innerHTML = html + '<button class="btn ghost" id="bx">Dismiss</button>';
     b.hidden = false;
-    $("#bx").onclick = () => { b.hidden = true; };
+    $("#bx").onclick = () => {
+      b.hidden = true;
+      bannerKind = null;
+      // show a notice that was held back while this one was displayed
+      const held = bannerPending;
+      bannerPending = null;
+      if (held) renderBanner(held.html, held.kind);
+    };
+  }
+
+  function banner(html, kind) {
+    const k = kind || "info";
+    const b = $("#banner");
+    // never let a lower-ranked notice clobber a live higher-ranked one
+    if (bannerKind && !b.hidden
+        && (BANNER_RANK[k] || 0) < (BANNER_RANK[bannerKind] || 0)) {
+      bannerPending = { html: html, kind: k };
+      diag.bannerSuppressed = (diag.bannerSuppressed || 0) + 1;
+      return false;
+    }
+    // a higher-ranked notice supersedes anything held back
+    bannerPending = null;
+    renderBanner(html, k);
+    return true;
   }
 
   /* ---------------- POIs ---------------- */
@@ -402,11 +587,8 @@
     poiLayer.clearLayers();
     const rend = L.canvas({ padding: .4 });
     visiblePois().forEach((p) => {
-      const m = L.circleMarker([p.y, p.x], {
-        renderer: rend, radius: COARSE ? 8 : 5,
-        color: "#141E1A", weight: 1, opacity: .5,
-        fillColor: CATCOLOR[p.c] || "#666", fillOpacity: .9
-      });
+      const m = L.circleMarker([p.y, p.x],
+        Object.assign({ renderer: rend }, leafletStyle(p, COARSE ? 8 : 5)));
       m.bindPopup(() => popup(p), { maxWidth: 300, autoPanPadding: [18, 70] });
       m.addTo(poiLayer);
     });
@@ -646,12 +828,15 @@
   /* Single source of truth for what the location button says and looks like.
      Keeping this in one function is what stops the four call sites (start,
      first fix, error, stop) from drifting into contradictory labels. */
+  // These labels are the SINGLE source of truth for the button's accessible
+  // name AND its visible tooltip: app.css renders the tooltip with
+  // content: attr(aria-label), so the two cannot drift apart.
   const LOC_STATES = {
     idle:      { pressed: "false", busy: "false", label: "Find my location", glyph: "◎" },
-    acquiring: { pressed: "true",  busy: "true",  label: "Acquiring your location — tap to use last known position", glyph: "◍" },
-    tracking:  { pressed: "true",  busy: "false", label: "Recentre the map on my location", glyph: "◉" },
-    error:     { pressed: "false", busy: "false", label: "Location unavailable — tap to try again", glyph: "◎" },
-    held:      { pressed: "false", busy: "false", label: "Tracking stopped — tap to start again", glyph: "◎" }
+    acquiring: { pressed: "true",  busy: "true",  label: "Acquiring location… — tap to use last known position", glyph: "◍" },
+    tracking:  { pressed: "true",  busy: "false", label: "Recentre on my location", glyph: "◉" },
+    error:     { pressed: "false", busy: "false", label: "Location unavailable — try again", glyph: "◎" },
+    held:      { pressed: "false", busy: "false", label: "Tracking stopped — start again", glyph: "◎" }
   };
   let locState = "idle";
   function setLocState(name) {
@@ -882,7 +1067,15 @@
     return best;
   }
   function renderNext() {
-    const km = me && me.proj ? me.proj.km : 0;
+    // Calculations are unchanged: with no position we still measure from km 0.
+    // What changes is that we now SAY so. Previously the panel printed
+    // "Food 0.1 km" while the position read "Position not set" -- distances
+    // from Greussenheim presented as if they were distances from the rider.
+    const havePos = !!(me && me.proj);
+    const km = havePos ? me.proj.km : 0;
+    const q1 = $("#pos-qual"), q2 = $("#ahead-qual");
+    if (q1) q1.hidden = havePos;
+    if (q2) q2.hidden = havePos;
     const ul = $("#ahead"); ul.innerHTML = "";
     const list = $("#next-list"); list.innerHTML = "";
     AHEAD.forEach(([label, test], idx) => {
@@ -1070,6 +1263,66 @@
     ctx.fillText(Math.round(mx) + " m", 4, top + 2);
   }
 
+  /* ---------------- legend ----------------
+     iPhone has no hover, so the tooltips above cannot be the only explanation.
+     Every swatch here is produced by styleSwatch() -> markerStyle(), the same
+     function the map uses, so the legend cannot describe a style that is not
+     actually drawn. */
+  const LEGEND_TOOLS = [
+    ["◎", "Location", "Find, then recentre on your position. Tap again while tracking to recentre — it does not stop tracking."],
+    ["⊕", "Set position", "Drop your position at the map centre when GPS is unavailable."],
+    ["⤢", "Whole route", "Zoom out to the full Greußenheim → Cherbourg route."],
+    ["▤", "Basemap", "Choose the background map, or turn it off when offline."],
+    ["■", "Stop GPS", "In the position panel above — the only control that stops tracking. Your last fix is kept."]
+  ];
+  const LEGEND_MARKERS = [
+    ["Campsites", [
+      { c: "camping", t: "tent_confirmed", a: "open" },
+      { c: "camping", t: "tent_simple",    a: "open" },
+      { c: "camping", t: "tent_probable",  a: "not_stated" },
+      { c: "camping", t: "tent_no",        a: "open" },
+      { c: "camping", t: "caravan_only",   a: "open" },
+      { c: "camping", t: "tent_confirmed", a: "permission" },
+      { c: "camping", t: "tent_confirmed", a: "closed" }
+    ]],
+    ["Water", [
+      { c: "water", w: "confirmed" },
+      { c: "water", w: "tap_potable" },
+      { c: "water", w: "spring_potable" },
+      { c: "water", w: "tap_unknown" },
+      { c: "water", w: "point_uncertain" },
+      { c: "water", w: "cemetery_unverified" },
+      { c: "water", w: "not_potable" }
+    ]]
+  ];
+
+  function initLegend() {
+    const el = $("#legend");
+    if (!el) return;
+    let h = "<h4>Toolbar</h4><ul>";
+    LEGEND_TOOLS.forEach(([glyph, name, what]) => {
+      h += '<li><span class="gl" aria-hidden="true">' + glyph + "</span>"
+        + '<span class="tx"><b>' + esc(name) + "</b> <span>" + esc(what) + "</span></span></li>";
+    });
+    h += "</ul>";
+    LEGEND_MARKERS.forEach(([title, samples]) => {
+      h += "<h4>" + esc(title) + "</h4><ul>";
+      samples.forEach((sample) => {
+        const st = markerStyle(sample);
+        const label = st.availLabel || st.clsLabel || "Other";
+        const sub = st.availLabel && st.clsLabel ? st.clsLabel : "";
+        h += '<li><span class="sw">' + styleSwatch(sample, 26) + "</span>"
+          + '<span class="tx"><b>' + esc(label) + "</b>"
+          + (sub ? ' <span>(' + esc(sub) + ")</span>" : "") + "</span></li>";
+      });
+      h += "</ul>";
+    });
+    h += '<p class="note">These marks show what OpenStreetMap <b>records</b>, not what is '
+      + "open today. A confirmed pitch can still be full, shut or gone — phone ahead. "
+      + "Permission-required sites are drawn but are excluded from “Next tent pitch”.</p>";
+    el.innerHTML = h;
+  }
+
   /* ---------------- info + diagnostics ---------------- */
   function initInfo() {
     const p = D.provenance || {};
@@ -1180,7 +1433,7 @@
           w.addEventListener("statechange", () => {
             if (w.state === "installed" && navigator.serviceWorker.controller) {
               banner("<b>Update available</b>A newer Route Board has been downloaded."
-                + ' <button class="btn" id="upd">Reload now</button>');
+                + ' <button class="btn" id="upd">Reload now</button>', "update");
               const u = document.getElementById("upd");
               if (u) u.onclick = () => {
                 reloadRequested = true;

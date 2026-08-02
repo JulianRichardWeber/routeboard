@@ -17,12 +17,14 @@ import { fileURLToPath } from 'node:url';
 import { dirname, join, relative, sep } from 'node:path';
 import { spawn, execSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const PORT = 8099;
 const BASE_PATH = '/routeboard/';
-const URL = `http://127.0.0.1:${PORT}${BASE_PATH}`;
+// Ports are assigned by the OS and the server's identity is verified before
+// use. A fixed port let an orphan from a crashed run keep answering while the
+// new server failed to bind -- observed, and the reason for this change.
+let URL = null, INSTR_URL = null;
 
 // --- content hashing, used to prove the suite has zero side effects on the
 // committed production output ---
@@ -111,24 +113,43 @@ async function resolveLauncher() {
   );
 }
 
+/* Start a server on an OS-assigned port and PROVE its identity. Readiness is
+   not "something answered" -- it is "this exact server, with this run id". */
 function startServer(servedDir) {
-  const srv = spawn('python3', [join(HERE, 'serve.py'), String(PORT), servedDir],
-    { stdio: 'ignore', detached: true });
-  return srv;
+  const runId = randomUUID();
+  return new Promise((resolve, reject) => {
+    const child = spawn('python3', [join(HERE, 'serve.py'), '0', servedDir, runId],
+      { cwd: HERE, stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = '', err = '', settled = false;
+    const fail = (m) => { if (!settled) { settled = true; reject(new Error(m)); } };
+    child.stdout.on('data', (d) => {
+      out += d.toString();
+      const m = out.match(/PORT=(\d+)/);
+      if (m && !settled) {
+        settled = true;
+        resolve({ child, port: +m[1], runId, origin: `http://127.0.0.1:${m[1]}` });
+      }
+    });
+    child.stderr.on('data', (d) => { err += d.toString(); });
+    child.on('exit', (c) => fail('server exited early (' + c + ')\n' + err));
+    child.on('error', (e) => fail('server spawn failed: ' + e.message));
+    setTimeout(() => fail('server did not announce a port\n' + err), 10000);
+  });
 }
-async function waitForServer(url, timeoutMs = 8000) {
-  const start = Date.now();
-  while (Date.now() - start < timeoutMs) {
-    try {
-      const c = new AbortController();
-      const t = setTimeout(() => c.abort(), 800);
-      const r = await fetch(url, { signal: c.signal });
-      clearTimeout(t);
-      if (r.ok || r.status === 404) return true;
-    } catch { /* not up yet */ }
-    await new Promise((r) => setTimeout(r, 200));
-  }
-  return false;
+async function verifyServer(srv) {
+  const r = await fetch(`${srv.origin}/__test-run-id?cb=${Date.now()}`, { cache: 'no-store' });
+  const id = (await r.text()).trim();
+  if (id !== srv.runId) throw new Error('WRONG SERVER on port ' + srv.port
+    + ': got ' + id + ', expected ' + srv.runId + ' (stale process?)');
+  return true;
+}
+async function stopServer(srv) {
+  if (!srv || !srv.child || srv.child.exitCode !== null) return;
+  await new Promise((res) => {
+    srv.child.once('exit', res);
+    srv.child.kill('SIGTERM');
+    setTimeout(() => { try { srv.child.kill('SIGKILL'); } catch (e) {} res(); }, 3000);
+  });
 }
 
 const results = [];
@@ -177,9 +198,27 @@ async function main() {
   console.log('Building the private test workspace at ' + WORK + ' ...');
   buildInto(join(WORK, 'docs'));
 
-  const server = startServer(join(WORK, 'docs'));
-  const up = await waitForServer(URL.replace(BASE_PATH, '/'));
-  if (!up) { console.error('local server did not start'); process.exit(1); }
+  // An INSTRUMENTED copy of the same build, used only by the notification
+  // tests. It re-exposes banner() as RB.__banner so the tests can drive the
+  // real production function directly. Production ships without any such
+  // mutation hook -- see RB.bannerState(), which is read-only.
+  const INSTR = join(WORK, 'instrumented');
+  execSync(`cp -R "${join(WORK, 'docs')}" "${INSTR}"`);
+  {
+    const f = join(INSTR, 'app.js');
+    const src = readFileSync(f, 'utf8');
+    const marker = 'bannerState: function () {';
+    if (src.indexOf(marker) < 0) throw new Error('instrumentation anchor missing');
+    writeFileSync(f, src.replace(marker, '__banner: banner,\n      ' + marker));
+  }
+
+  const server = await startServer(join(WORK, 'docs'));
+  await verifyServer(server);
+  URL = server.origin + BASE_PATH;
+  const instrServer = await startServer(INSTR);
+  await verifyServer(instrServer);
+  INSTR_URL = instrServer.origin + BASE_PATH;
+  console.log(`servers: main ${server.port}, instrumented ${instrServer.port}`);
 
   const { puppeteer, executablePath } = await resolveLauncher();
   const browser = await puppeteer.launch({
@@ -1065,6 +1104,641 @@ async function main() {
     await p.close();
   }
 
+  /* ===== 2d. field-clarity release: markers, qualifier, tooltips, legend ===== */
+
+  // ---- marker styling ----
+  {
+    const p = await newPage({ width: 420, height: 912 }, true);
+    await p.goto(URL, { waitUntil: 'networkidle2', timeout: 60000 });
+    await new Promise((r) => setTimeout(r, 2400));
+
+    const st = await p.evaluate(() => {
+      const S = (o) => RB.markerStyle(o);
+      const camp = (t, a) => S({ c: 'camping', t: t, a: a || 'open' });
+      const wat = (w) => S({ c: 'water', w: w });
+      return {
+        camp: {
+          tent_confirmed: camp('tent_confirmed'), tent_simple: camp('tent_simple'),
+          tent_probable: camp('tent_probable'), tent_no: camp('tent_no'),
+          caravan_only: camp('caravan_only'), tent_unknown: camp('tent_unknown'),
+          permission: camp('tent_confirmed', 'permission'),
+          closed: camp('tent_confirmed', 'closed'),
+          restricted: camp('tent_confirmed', 'unknown_or_restricted')
+        },
+        water: {
+          confirmed: wat('confirmed'), tap_potable: wat('tap_potable'),
+          spring_potable: wat('spring_potable'), tap_unknown: wat('tap_unknown'),
+          point_uncertain: wat('point_uncertain'),
+          cemetery_unverified: wat('cemetery_unverified'), not_potable: wat('not_potable')
+        },
+        fallbacks: {
+          unknownClass: S({ c: 'camping', t: 'nonsense', a: 'open' }),
+          missingClass: S({ c: 'camping' }),
+          emptyObj: S({}),
+          otherCat: S({ c: 'food' })
+        }
+      };
+    });
+
+    const sig = (x) => [x.fill, x.r, x.weight, x.stroke, x.dash].join('|');
+    const campSigs = Object.entries(st.camp).map(([k, v]) => [k, sig(v)]);
+    const uniqCamp = new Set(campSigs.map((x) => x[1]));
+    ok('every campsite class + availability override has a DISTINCT style',
+      uniqCamp.size === campSigs.length,
+      JSON.stringify(campSigs.map((x) => x[0] + '=' + x[1])));
+    const waterSigs = Object.entries(st.water).map(([k, v]) => [k, sig(v)]);
+    ok('every water confidence class has a DISTINCT style',
+      new Set(waterSigs.map((x) => x[1])).size === waterSigs.length,
+      JSON.stringify(waterSigs.map((x) => x[0] + '=' + x[1])));
+
+    // the safety-critical contrasts
+    ok('tent_confirmed is solid-filled and tent_no is hollow',
+      st.camp.tent_confirmed.fill >= 0.9 && st.camp.tent_no.fill === 0,
+      JSON.stringify([st.camp.tent_confirmed.fill, st.camp.tent_no.fill]));
+    ok('caravan_only is hollow, never solid like a confirmed pitch',
+      st.camp.caravan_only.fill === 0);
+    ok('confirmed water is solid and cemetery_unverified is hollow AND smaller',
+      st.water.confirmed.fill >= 0.9 && st.water.cemetery_unverified.fill === 0
+        && st.water.cemetery_unverified.r < st.water.confirmed.r,
+      JSON.stringify([st.water.confirmed, st.water.cemetery_unverified]));
+    ok('not_potable carries a warning stroke distinct from potable',
+      st.water.not_potable.stroke !== st.water.confirmed.stroke
+        && st.water.not_potable.fill === 0, JSON.stringify(st.water.not_potable));
+    ok('permission-required uses a distinct amber stroke',
+      st.camp.permission.stroke !== st.camp.tent_confirmed.stroke,
+      JSON.stringify(st.camp.permission));
+    ok('closed uses a warning stroke distinct from permission',
+      st.camp.closed.stroke !== st.camp.permission.stroke, JSON.stringify(st.camp.closed));
+    ok('availability override preserves the tent fill (both facts readable)',
+      st.camp.permission.fill === st.camp.tent_confirmed.fill,
+      JSON.stringify([st.camp.permission.fill, st.camp.tent_confirmed.fill]));
+
+    // colour-independent: distinguishable with colour removed
+    const shape = (x) => [x.fill, x.r, x.weight, x.dash].join('|');
+    ok('campsite classes differ WITHOUT colour (fill/radius/weight/dash)',
+      new Set(Object.values(st.camp).map(shape)).size >= 6,
+      JSON.stringify(Object.entries(st.camp).map(([k, v]) => k + '=' + shape(v))));
+    ok('water classes differ WITHOUT colour',
+      new Set(Object.values(st.water).map(shape)).size >= 6,
+      JSON.stringify(Object.entries(st.water).map(([k, v]) => k + '=' + shape(v))));
+
+    // safe fallbacks
+    ok('unknown / missing classifications fall back safely, never throw',
+      st.fallbacks.unknownClass && st.fallbacks.missingClass && st.fallbacks.emptyObj
+        && st.fallbacks.otherCat, JSON.stringify(st.fallbacks));
+    ok('fallback style is the plain category dot',
+      st.fallbacks.unknownClass.clsLabel === null && st.fallbacks.unknownClass.fill === 0.9,
+      JSON.stringify(st.fallbacks.unknownClass));
+
+    // counts and eligibility untouched
+    const unchanged = await p.evaluate(() => {
+      const j = RB.data;
+      const camping = j.pois.filter((x) => x.c === 'camping').length;
+      const water = j.pois.filter((x) => x.c === 'water').length;
+      const drawn = RB.poiLayer().getLayers().length;
+      // "Next tent pitch" must still exclude permission/closed
+      const ahead = Array.from(document.getElementById('next-list').children)
+        .map((li) => li.textContent.replace(/\s+/g, ' ').trim());
+      return { total: j.pois.length, camping: camping, water: water, drawn: drawn, ahead: ahead };
+    });
+    ok('marker styling did not change POI counts', unchanged.total === 9642
+      && unchanged.camping === 377 && unchanged.water === 1984, JSON.stringify(unchanged));
+    ok('markers are still drawn for the default filter set', unchanged.drawn > 3000,
+      'drawn=' + unchanged.drawn);
+
+    const elig = await p.evaluate(() => {
+      const plausible = ['tent_confirmed', 'tent_simple', 'tent_probable'];
+      const approach = ['open', 'customers', 'not_stated'];
+      const km = 0;
+      let best = null;
+      for (const x of RB.data.pois) {
+        if (x.c !== 'camping' || x.k < km || x.o > 3000) continue;
+        if (plausible.indexOf(x.t) < 0 || approach.indexOf(x.a) < 0) continue;
+        if (!best || x.k < best.k) best = x;
+      }
+      return best ? { t: best.t, a: best.a } : null;
+    });
+    ok('Ahead eligibility rules unchanged: first tent pitch is plausible + approachable',
+      elig && ['tent_confirmed', 'tent_simple', 'tent_probable'].indexOf(elig.t) >= 0
+        && ['open', 'customers', 'not_stated'].indexOf(elig.a) >= 0, JSON.stringify(elig));
+
+    // popups intact
+    const pop = await p.evaluate(async () => {
+      // Exercise the popup RENDERER for a classified campsite. Hunting for a
+      // specific marker instance is brittle (it may be filtered out of the
+      // current view); popupHtml() is the unit that must keep working.
+      const target = RB.data.pois.find((x) => x.c === 'camping' && x.t && x.a);
+      const d = document.createElement('div');
+      d.innerHTML = RB.popupHtml(target);
+      return { badges: d.querySelectorAll('.badge').length,
+               hasEvidence: /Evidence:/.test(d.textContent),
+               acts: d.querySelectorAll('.acts a, .acts button').length,
+               cls: target.t, avail: target.a };
+    });
+    ok('popup classification badges survive the marker change', pop.badges >= 1,
+      JSON.stringify(pop));
+    ok('popup actions survive the marker change', pop.acts >= 3, JSON.stringify(pop));
+    ok('no page errors from marker styling', p._errs.length === 0, p._errs.join(' | '));
+    await p.close();
+  }
+
+  // ---- Ahead route-start qualifier ----
+  for (const [vpName, vp] of [
+    ['portrait 420x912', { width: 420, height: 912 }],
+    ['landscape 912x420', { width: 912, height: 420 }]
+  ]) {
+    const p = await newPage(vp, true);
+    await p.evaluateOnNewDocument(GEO_STUB);
+    await p.goto(URL, { waitUntil: 'networkidle2', timeout: 60000 });
+    await new Promise((r) => setTimeout(r, 2300));
+
+    const none = await p.evaluate(() => {
+      document.getElementById('handle').click();
+      const q1 = document.getElementById('pos-qual'), q2 = document.getElementById('ahead-qual');
+      const r1 = q1.getBoundingClientRect();
+      return { q1Hidden: q1.hidden, q2Hidden: q2.hidden,
+               text: q1.textContent.replace(/\s+/g, ' ').trim(),
+               posLbl: document.getElementById('pos-lbl').textContent,
+               inViewport: r1.left >= 0 && r1.right <= window.innerWidth,
+               noOverflow: q1.scrollWidth <= q1.clientWidth + 1 };
+    });
+    ok(vpName + ': with no position, the route-start qualifier is VISIBLE',
+      none.q1Hidden === false && none.q2Hidden === false, JSON.stringify(none));
+    ok(vpName + ': qualifier wording names route start and asks for a position',
+      /route start/i.test(none.text) && /set your position/i.test(none.text), none.text);
+    ok(vpName + ': qualifier is inside the viewport and does not overflow',
+      none.inViewport && none.noOverflow, JSON.stringify(none));
+
+    const manual = await p.evaluate(() => {
+      document.getElementById('t-pin').click();
+      return { q1: document.getElementById('pos-qual').hidden,
+               q2: document.getElementById('ahead-qual').hidden,
+               km: document.getElementById('pos-km').textContent };
+    });
+    ok(vpName + ': MANUAL position removes the qualifier from both views',
+      manual.q1 === true && manual.q2 === true, JSON.stringify(manual));
+
+    const gps = await p.evaluate(async () => {
+      const i = 30000, pt = RB.index.pts[i];
+      window.__setGeoMock('success', { latitude: pt[0], longitude: pt[1], accuracy: 12 });
+      document.getElementById('t-loc').click();
+      await new Promise((r) => setTimeout(r, 400));
+      return { q1: document.getElementById('pos-qual').hidden,
+               q2: document.getElementById('ahead-qual').hidden,
+               km: document.getElementById('pos-km').textContent };
+    });
+    ok(vpName + ': GPS position removes the qualifier from both views',
+      gps.q1 === true && gps.q2 === true && /km \d/.test(gps.km), JSON.stringify(gps));
+    ok(vpName + ': compact and full qualifier states stay consistent',
+      none.q1Hidden === none.q2Hidden && manual.q1 === manual.q2 && gps.q1 === gps.q2);
+    await p.close();
+  }
+
+  // ---- tooltips ----
+  {
+    const p = await newPage({ width: 1280, height: 860 }, false);
+    // Headless Chrome reports hover:none / pointer:coarse even at desktop size,
+    // so a fine-pointer device must be emulated explicitly -- otherwise the
+    // hover rule is (correctly) suppressed and the test would be meaningless.
+    // puppeteer's emulateMediaFeatures() allowlist excludes hover/pointer, so
+    // this goes through CDP directly.
+    const cdp = await p.createCDPSession();
+    await cdp.send('Emulation.setEmulatedMedia', { media: 'screen', features: [
+      { name: 'hover', value: 'hover' }, { name: 'pointer', value: 'fine' }] });
+    await p.evaluateOnNewDocument(GEO_STUB);
+    await p.goto(URL, { waitUntil: 'networkidle2', timeout: 60000 });
+    await new Promise((r) => setTimeout(r, 2300));
+
+    const tips = await p.evaluate(() => {
+      const ids = ['t-loc', 't-pin', 't-fit', 't-layers'];
+      return ids.map((id) => {
+        const el = document.getElementById(id);
+        const cs = getComputedStyle(el, '::after');
+        return { id: id, aria: el.getAttribute('aria-label'), content: cs.content,
+                 pe: cs.pointerEvents, right: cs.right };
+      });
+    });
+    tips.forEach((t) => {
+      ok('tooltip exists for ' + t.id + ' and is bound to aria-label',
+        /attr\(aria-label\)|"/.test(t.content) && !!t.aria, JSON.stringify(t));
+      ok('tooltip for ' + t.id + ' does not intercept pointer events',
+        t.pe === 'none', t.pe);
+    });
+    const expected = { 't-pin': /set position at map centre/i, 't-fit': /whole route/i,
+                       't-layers': /basemap/i };
+    Object.entries(expected).forEach(([id, re]) => {
+      const t = tips.find((x) => x.id === id);
+      ok('control ' + id + ' explains itself correctly', re.test(t.aria), t.aria);
+    });
+
+    // hover + focus visibility
+    const vis = await p.evaluate(() => {
+      const el = document.getElementById('t-fit');
+      const before = getComputedStyle(el, '::after').visibility;
+      el.focus();
+      const focused = getComputedStyle(el, '::after').visibility;
+      return { before, focused, matchesFocusVisible: el.matches(':focus-visible') };
+    });
+    ok('tooltip is hidden at rest', vis.before === 'hidden', vis.before);
+    ok('tooltip becomes visible on keyboard focus',
+      vis.focused === 'visible', JSON.stringify(vis));
+    // Hover RENDERING cannot be verified here: headless Chrome reports
+    // hover:none / pointer:coarse and neither puppeteer's emulateMediaFeatures
+    // nor CDP Emulation.setEmulatedMedia changes that in this environment
+    // (verified: matchMedia('(hover:hover)') stays false). The :hover pseudo
+    // class itself does match. So we assert the RULE and its gate exist and are
+    // correctly scoped, and the visual hover check goes on the device
+    // checklist for a real Mac trackpad.
+    const hoverRule = await p.evaluate(() => {
+      const out = { hoverRuleInHoverMedia: false, focusRule: false, mediaText: null };
+      Array.from(document.styleSheets).forEach((sh) => {
+        let rules; try { rules = Array.from(sh.cssRules); } catch (e) { return; }
+        rules.forEach((r) => {
+          if (r.type === CSSRule.MEDIA_RULE && /hover\s*:\s*hover/.test(r.conditionText || '')) {
+            Array.from(r.cssRules).forEach((ir) => {
+              if (/\.tool:hover::after/.test(ir.selectorText || '')) {
+                out.hoverRuleInHoverMedia = true; out.mediaText = r.conditionText;
+              }
+            });
+          }
+          if (/\.tool:focus-visible::after/.test(r.selectorText || '')) out.focusRule = true;
+        });
+      });
+      return out;
+    });
+    ok('a hover tooltip rule exists AND is gated behind (hover:hover)',
+      hoverRule.hoverRuleInHoverMedia, JSON.stringify(hoverRule));
+    ok('the hover gate also requires a fine pointer (no sticky touch hover)',
+      /pointer\s*:\s*fine/.test(hoverRule.mediaText || ''), String(hoverRule.mediaText));
+    ok('an unconditional :focus-visible rule exists so keyboard users are never gated',
+      hoverRule.focusRule, JSON.stringify(hoverRule));
+
+    // location tooltip tracks the state machine, and stays == aria-label
+    const states = await p.evaluate(async () => {
+      const b = document.getElementById('t-loc');
+      const grab = () => ({ state: b.dataset.state, aria: b.getAttribute('aria-label'),
+                            content: getComputedStyle(b, '::after').content });
+      const out = { idle: grab() };
+      window.__setGeoMock('pending'); b.click();
+      await new Promise((r) => setTimeout(r, 150)); out.acquiring = grab();
+      const i = 30000, pt = RB.index.pts[i];
+      window.__setGeoMock('success', { latitude: pt[0], longitude: pt[1], accuracy: 12 });
+      window.__fireWatch();
+      await new Promise((r) => setTimeout(r, 300)); out.tracking = grab();
+      document.getElementById('pos-stop').click();
+      await new Promise((r) => setTimeout(r, 150)); out.held = grab();
+      window.__setGeoMock('denied'); b.click();
+      await new Promise((r) => setTimeout(r, 250)); out.error = grab();
+      return out;
+    });
+    ['idle', 'acquiring', 'tracking', 'held', 'error'].forEach((k) => {
+      ok('location tooltip present in state: ' + k,
+        !!states[k].aria && states[k].content !== 'none', JSON.stringify(states[k]));
+    });
+    ok('location tooltip wording differs across idle/acquiring/tracking/held',
+      new Set([states.idle.aria, states.acquiring.aria, states.tracking.aria,
+               states.held.aria]).size === 4,
+      JSON.stringify([states.idle.aria, states.acquiring.aria, states.tracking.aria,
+                      states.held.aria]));
+    ok('acquiring tooltip says acquiring', /acquiring/i.test(states.acquiring.aria));
+    ok('tracking tooltip offers recentre', /recentre|recenter/i.test(states.tracking.aria));
+    ok('held tooltip offers to start again', /start again/i.test(states.held.aria));
+    ok('error tooltip offers to try again', /try again|unavailable/i.test(states.error.aria));
+    // synchronisation is structural: content IS attr(aria-label)
+    const sync = await p.evaluate(() => {
+      const b = document.getElementById('t-loc');
+      const raw = Array.from(document.styleSheets).flatMap((sh) => {
+        try { return Array.from(sh.cssRules); } catch (e) { return []; }
+      }).filter((r) => r.selectorText && /\.tool::after/.test(r.selectorText))
+        .map((r) => r.style.content);
+      return { rules: raw, aria: b.getAttribute('aria-label') };
+    });
+    ok('tooltip text is generated FROM aria-label (single source of truth)',
+      sync.rules.some((c) => /attr\(aria-label\)/.test(c || '')), JSON.stringify(sync.rules));
+    await p.close();
+  }
+
+  // tooltip geometry + coarse pointer
+  for (const [vpName, vp] of [
+    ['portrait 420x912', { width: 420, height: 912 }],
+    ['landscape 912x420', { width: 912, height: 420 }]
+  ]) {
+    const p = await newPage(vp, true);   // coarse pointer / touch
+    await p.goto(URL, { waitUntil: 'networkidle2', timeout: 60000 });
+    await new Promise((r) => setTimeout(r, 2300));
+    const geom = await p.evaluate(() => {
+      const el = document.getElementById('t-loc');
+      const cs = getComputedStyle(el, '::after');
+      const box = el.getBoundingClientRect();
+      return { rightOffset: cs.right, maxW: cs.maxWidth,
+               btnRight: Math.round(box.right), vw: window.innerWidth,
+               visibility: cs.visibility };
+    });
+    ok(vpName + ': tooltip extends LEFT (positioned off the right of the button)',
+      /calc|px/.test(geom.rightOffset), JSON.stringify(geom));
+    ok(vpName + ': tooltip is width-capped so it cannot run off-screen',
+      /min|px|%/.test(geom.maxW), geom.maxW);
+    ok(vpName + ': tooltip is NOT shown at rest on a coarse pointer',
+      geom.visibility === 'hidden', geom.visibility);
+
+    // a first tap must activate, not merely reveal
+    const tap = await p.evaluate(async () => {
+      const before = document.getElementById('sheet').dataset.open;
+      const centre = RB.map.getCenter();
+      document.getElementById('t-pin').click();   // one tap
+      await new Promise((r) => setTimeout(r, 200));
+      return { kmSet: document.getElementById('pos-km').textContent,
+               qualHidden: document.getElementById('pos-qual').hidden,
+               moved: Math.round(centre.distanceTo(RB.map.getCenter())) };
+    });
+    ok(vpName + ': first tap on a coarse pointer ACTIVATES the control',
+      /km \d/.test(tap.kmSet) && tap.qualHidden === true, JSON.stringify(tap));
+    await p.close();
+  }
+
+  // reduced motion
+  {
+    const p = await newPage({ width: 1280, height: 860 }, false);
+    await p.emulateMediaFeatures([{ name: 'prefers-reduced-motion', value: 'reduce' }]);
+    await p.goto(URL, { waitUntil: 'networkidle2', timeout: 60000 });
+    await new Promise((r) => setTimeout(r, 2200));
+    const rm = await p.evaluate(() => {
+      const cs = getComputedStyle(document.getElementById('t-loc'), '::after');
+      return { transition: cs.transitionDuration,
+               reduced: matchMedia('(prefers-reduced-motion: reduce)').matches };
+    });
+    ok('reduced motion is emulated', rm.reduced === true);
+    ok('tooltip transition is disabled under reduced motion',
+      parseFloat(rm.transition) === 0, rm.transition);
+    await p.close();
+  }
+
+  // ---- Info legend ----
+  for (const [vpName, vp] of [
+    ['portrait 420x912', { width: 420, height: 912 }],
+    ['landscape 912x420', { width: 912, height: 420 }]
+  ]) {
+    const p = await newPage(vp, true);
+    await p.goto(URL, { waitUntil: 'networkidle2', timeout: 60000 });
+    await new Promise((r) => setTimeout(r, 2300));
+    const leg = await p.evaluate(() => {
+      document.getElementById('handle').click();
+      document.querySelector('[data-tab="info"]').click();
+      const el = document.getElementById('legend');
+      const txt = el.textContent.replace(/\s+/g, ' ');
+      const overflow = el.scrollWidth > el.clientWidth + 1;
+      const rect = el.getBoundingClientRect();
+      return { items: el.querySelectorAll('li').length, svgs: el.querySelectorAll('svg').length,
+               txt: txt, overflow: overflow,
+               inViewport: rect.left >= 0 && rect.right <= window.innerWidth + 1,
+               bodyOverflow: document.documentElement.scrollWidth <= window.innerWidth + 1 };
+    });
+    const need = [/recentre|recenter/i, /map centre/i, /whole route|full route/i, /basemap/i,
+                  /stop gps/i, /tent confirmed/i, /simple/i, /probably tent/i,
+                  /not tent-compatible/i, /caravan/i, /permission required/i,
+                  /confirmed drinking water/i, /uncertain/i, /cemetery/i, /not drinking water/i];
+    const missing = need.filter((re) => !re.test(leg.txt)).map(String);
+    ok(vpName + ': legend covers every required toolbar and marker meaning',
+      missing.length === 0, 'missing: ' + missing.join(' '));
+    ok(vpName + ': legend renders real SVG swatches', leg.svgs >= 14, 'svgs=' + leg.svgs);
+    ok(vpName + ': legend needs no horizontal scrolling',
+      !leg.overflow && leg.inViewport && leg.bodyOverflow, JSON.stringify(leg));
+    await p.close();
+  }
+
+  // legend swatches are generated from the SAME style function as the map
+  {
+    const p = await newPage({ width: 420, height: 912 }, true);
+    await p.goto(URL, { waitUntil: 'networkidle2', timeout: 60000 });
+    await new Promise((r) => setTimeout(r, 2300));
+    const drift = await p.evaluate(() => {
+      document.getElementById('handle').click();
+      document.querySelector('[data-tab="info"]').click();
+      const svgs = Array.from(document.querySelectorAll('#legend svg circle'));
+      const samples = RB.legendSamples().flatMap(([, list]) => list);
+      const mismatches = [];
+      samples.forEach((sample, i) => {
+        const st = RB.markerStyle(sample);
+        const c = svgs[i];
+        if (!c) { mismatches.push('missing swatch ' + i); return; }
+        const got = { fill: c.getAttribute('fill'),
+                      fo: parseFloat(c.getAttribute('fill-opacity')),
+                      stroke: c.getAttribute('stroke'),
+                      w: parseFloat(c.getAttribute('stroke-width')),
+                      dash: c.getAttribute('stroke-dasharray') };
+        if (got.fill !== st.base || got.fo !== st.fill || got.stroke !== st.stroke
+            || got.w !== st.weight || (got.dash || null) !== st.dash) {
+          mismatches.push(JSON.stringify({ i, got, want: st }));
+        }
+      });
+      return { count: samples.length, mismatches };
+    });
+    ok('every legend swatch matches markerStyle() exactly (no drift possible)',
+      drift.mismatches.length === 0 && drift.count >= 14,
+      'count=' + drift.count + ' mismatches=' + drift.mismatches.slice(0, 2).join(' | '));
+    await p.close();
+  }
+
+  /* ===== 2e. notification priority: update prompt vs no-map notice ===== */
+  {
+    // Served from the INSTRUMENTED build, which re-exposes banner() as
+    // RB.__banner. The production bundle has no such hook.
+    //
+    // Own browser + own userDataDir: by this point the shared browser has
+    // service-worker registrations and caches from the main origin, and a
+    // cached app.js was being served here instead of the instrumented one
+    // (verified: the instrumented build exposes the hook correctly in a clean
+    // browser). Isolating this section removes that carry-over.
+    const bnBrowser = await puppeteer.launch({
+      executablePath, headless: 'new', userDataDir: mkdtempSync(join(tmpdir(), 'rb-bn-')),
+      args: ['--no-sandbox', '--disable-dev-shm-usage'],
+    });
+    const p = await bnBrowser.newPage();
+    await p.setViewport({ width: 420, height: 912, isMobile: true, hasTouch: true });
+    p._errs = [];
+    p.on('pageerror', (e) => p._errs.push('PAGEERROR ' + e.message.slice(0, 160)));
+    await p.setRequestInterception(true);
+    p.on('request', (r) => (/tile|arcgis|opentopomap|cyclosm/.test(r.url())
+      ? r.abort() : r.continue()));
+    await p.goto(INSTR_URL, { waitUntil: 'networkidle2', timeout: 60000 });
+    await new Promise((r) => setTimeout(r, 2300));
+
+    const UPDATE_HTML = '<b>Update available</b>A newer Route Board has been downloaded.'
+      + ' <button class="btn" id="upd">Reload now</button>';
+
+    // ORDER 1: update prompt is showing, then the no-map timer fires.
+    // This is the collision that was reproduced against the unprotected code:
+    // #upd and its click handler were destroyed.
+    const order1 = await p.evaluate((updHtml) => {
+      RB.__banner(updHtml, 'update');
+      let clicked = false;
+      document.getElementById('upd').onclick = () => { clicked = true; };
+      const before = { upd: !!document.getElementById('upd'),
+                       connected: document.getElementById('upd').isConnected };
+      const accepted = RB.__banner('<b>No background map</b>Tiles did not load.', 'info');
+      const el = document.getElementById('upd');
+      const after = { upd: !!el, connected: !!(el && el.isConnected),
+                      text: document.getElementById('banner').textContent.slice(0, 30) };
+      // Null-safe on purpose: when the protection is removed the control is
+      // destroyed, and this must FAIL AN ASSERTION rather than throw and abort
+      // the run before any failure is recorded.
+      if (el) el.click();
+      return { before, after, accepted: accepted === true, clickWorks: clicked };
+    }, UPDATE_HTML);
+    ok('the update prompt survives a later no-map notice',
+      order1.after.upd && order1.after.connected, JSON.stringify(order1));
+    ok('the no-map notice is suppressed rather than overwriting the update',
+      order1.accepted === false && /Update available/.test(order1.after.text),
+      JSON.stringify(order1));
+    ok('the update control REMAINS OPERABLE after the competing notice',
+      order1.clickWorks === true, JSON.stringify(order1));
+
+    // ORDER 2: no-map first, then an update becomes available -> update wins.
+    const order2 = await p.evaluate((updHtml) => {
+      document.getElementById('bx').click();          // clear state
+      RB.__banner('<b>No background map</b>Tiles did not load.', 'info');
+      const first = document.getElementById('banner').textContent.slice(0, 20);
+      const accepted = RB.__banner(updHtml, 'update');
+      return { first, accepted, upd: !!document.getElementById('upd'),
+               text: document.getElementById('banner').textContent.slice(0, 20) };
+    }, UPDATE_HTML);
+    ok('an update prompt DOES replace an existing no-map notice',
+      order2.accepted === true && order2.upd && /Update/.test(order2.text),
+      JSON.stringify(order2));
+
+    // ORDER 3: both within a short interval, interleaved repeatedly.
+    const order3 = await p.evaluate((updHtml) => {
+      document.getElementById('bx').click();
+      RB.__banner(updHtml, 'update');
+      for (let i = 0; i < 5; i++) RB.__banner('<b>No background map</b>x', 'info');
+      const el = document.getElementById('upd');
+      return { upd: !!el, connected: !!(el && el.isConnected),
+               text: document.getElementById('banner').textContent.slice(0, 20) };
+    }, UPDATE_HTML);
+    ok('repeated no-map notices cannot erode the update prompt',
+      order3.upd && order3.connected && /Update/.test(order3.text),
+      JSON.stringify(order3));
+
+    // ORDER 4: activation AFTER the competing notice would have fired.
+    const order4 = await p.evaluate(async (updHtml) => {
+      document.getElementById('bx').click();
+      RB.__banner(updHtml, 'update');
+      let clicked = false;
+      const u0 = document.getElementById('upd');
+      if (u0) u0.onclick = () => { clicked = true; };
+      RB.__banner('<b>No background map</b>later notice', 'info');
+      await new Promise((r) => setTimeout(r, 300));
+      const el = document.getElementById('upd');
+      if (el) el.click();
+      return { present: !!el, clicked };
+    }, UPDATE_HTML);
+    ok('the update can still be activated after the competing notice fires',
+      order4.present && order4.clicked, JSON.stringify(order4));
+
+    // ORDER 5: keyboard accessibility of the update control.
+    const order5 = await p.evaluate((updHtml) => {
+      document.getElementById('bx').click();
+      RB.__banner(updHtml, 'update');
+      RB.__banner('<b>No background map</b>x', 'info');
+      const el = document.getElementById('upd');
+      let viaKeyboard = false;
+      if (!el) return { present: false, focused: false, tag: null, viaKeyboard: false };
+      el.onclick = () => { viaKeyboard = true; };
+      el.focus();
+      const focused = document.activeElement === el;
+      el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      el.click();                                   // native button activation
+      return { present: true, focused, tag: el.tagName, viaKeyboard };
+    }, UPDATE_HTML);
+    ok('the update control is focusable and keyboard-operable after a competing notice',
+      order5.present && order5.focused && order5.tag === 'BUTTON' && order5.viaKeyboard,
+      JSON.stringify(order5));
+
+    // dismissing clears priority so ordinary notices work again
+    const cleared = await p.evaluate(() => {
+      document.getElementById('bx').click();
+      const accepted = RB.__banner('<b>No background map</b>after dismiss', 'info');
+      return { accepted, text: document.getElementById('banner').textContent.slice(0, 20) };
+    });
+    ok('dismissing the update clears priority so later notices can show',
+      cleared.accepted === true && /No background/.test(cleared.text),
+      JSON.stringify(cleared));
+
+    // A suppressed informational notice is HELD, not discarded: after the
+    // update prompt is dismissed the offline explanation appears.
+    const held = await p.evaluate((updHtml) => {
+      document.getElementById('bx').click();          // clean slate
+      RB.__banner(updHtml, 'update');
+      const suppressed = RB.__banner('<b>No background map</b>held notice', 'info');
+      const whileShowing = { text: document.getElementById('banner').textContent.slice(0, 20),
+                             state: RB.bannerState() };
+      document.getElementById('bx').click();          // dismiss the update
+      const after = { hidden: document.getElementById('banner').hidden,
+                      text: document.getElementById('banner').textContent.slice(0, 20),
+                      state: RB.bannerState() };
+      return { suppressed, whileShowing, after };
+    }, UPDATE_HTML);
+    ok('a suppressed notice is recorded as pending, not discarded',
+      held.suppressed === false && held.whileShowing.state.pending === 'info',
+      JSON.stringify(held.whileShowing));
+    ok('the held notice is shown after the update prompt is dismissed',
+      held.after.hidden === false && /No background/.test(held.after.text),
+      JSON.stringify(held.after));
+    ok('the pending slot is cleared once the held notice is shown',
+      held.after.state.pending === null, JSON.stringify(held.after.state));
+
+    // only ONE pending notice is retained -- the most recent
+    const single = await p.evaluate((updHtml) => {
+      document.getElementById('bx').click();
+      RB.__banner(updHtml, 'update');
+      RB.__banner('<b>No background map</b>first held', 'info');
+      RB.__banner('<b>No background map</b>second held', 'info');
+      const pending = RB.bannerState().pending;
+      document.getElementById('bx').click();
+      const shown = document.getElementById('banner').textContent;
+      const stillPending = RB.bannerState().pending;
+      document.getElementById('bx').click();
+      return { pending, second: /second held/.test(shown), first: /first held/.test(shown),
+               stillPending };
+    }, UPDATE_HTML);
+    ok('at most one pending notice is retained, the most recent',
+      single.pending === 'info' && single.second && !single.first
+        && single.stillPending === null, JSON.stringify(single));
+
+    // a higher-ranked notice supersedes anything held back
+    const supersede = await p.evaluate((updHtml) => {
+      document.getElementById('bx').click();
+      RB.__banner(updHtml, 'update');
+      RB.__banner('<b>No background map</b>held', 'info');
+      RB.__banner(updHtml, 'update');                 // update again
+      const pending = RB.bannerState().pending;
+      document.getElementById('bx').click();
+      return { pending, hiddenAfterDismiss: document.getElementById('banner').hidden };
+    }, UPDATE_HTML);
+    ok('a further update supersedes a held informational notice',
+      supersede.pending === null && supersede.hiddenAfterDismiss === true,
+      JSON.stringify(supersede));
+    ok('no page errors from notification priority', p._errs.length === 0,
+      p._errs.join(' | '));
+
+    // production call sites must be tagged with the intended classes --
+    // testing only the internal ranking function would miss a mis-tagged caller
+    const callers = await p.evaluate(async () => {
+      const src = await (await fetch('app.js?cb=' + Date.now(), { cache: 'no-store' })).text();
+      const noMap = /banner\("<b>No background map<\/b>[\s\S]{0,400}?"info"\)/.test(src);
+      const update = /banner\("<b>Update available<\/b>[\s\S]{0,300}?"update"\)/.test(src);
+      return { noMap, update };
+    });
+    ok('the no-map production call site is tagged "info"', callers.noMap,
+      JSON.stringify(callers));
+    ok('the update production call site is tagged "update"', callers.update,
+      JSON.stringify(callers));
+
+    await p.close();
+    await bnBrowser.close();
+  }
+
+
   /* ===================== 3. iPhone Air real dimensions + smaller fallback ===================== */
   for (const [name, vp] of [
     ['iPhone Air portrait (420x912)', { width: 420, height: 912 }],
@@ -1103,7 +1777,16 @@ async function main() {
     await p.close();
   }
 
-  /* ===================== 4. service worker: install + REAL update ===================== */
+  /* ===================== 4. service worker: install + offline ===================== */
+  //
+  // The service-worker UPDATE handshake now lives in its own entry point,
+  // test-sw.mjs. Its subject is browser-global registration state, so it needs
+  // its own temp build, OS-assigned port, verified server identity, fresh
+  // userDataDir and browser process -- none of which can be guaranteed after
+  // ~25 page create/close cycles in this shared browser. Run it with:
+  //     node test-sw.mjs --runs 3
+  // Install + offline behaviour remain here because they do not depend on a
+  // second build.
   {
     const p = await browser.newPage();
     await p.setViewport({ width: 420, height: 912, isMobile: true, hasTouch: true });
@@ -1139,45 +1822,6 @@ async function main() {
     ok('offline reload keeps the authoritative route length', /1187/.test(off.handle), off.handle);
     ok('offline reload has no page errors', errs.length === 0, errs.join(' | '));
     await p.setOfflineMode(false);
-
-    // build.py always reads its templates from the checked-in src/, so
-    // exercising a "new version was published" scenario still requires a
-    // real (temporary) edit there -- but the REBUILD TARGET is the private
-    // temp workspace from earlier, never the committed docs/. The already
-    //-running server is pointed at that same workspace, so it picks up the
-    // v2 files exactly as a real redeploy would. src/app.css is restored in
-    // the finally block regardless of outcome.
-    const cssPath = join(HERE, 'src', 'app.css');
-    const orig = readFileSync(cssPath, 'utf8');
-    writeFileSync(cssPath, orig + '\n/* test-update-marker */\n');
-    try {
-      buildInto(join(WORK, 'docs'));
-    } finally {
-      writeFileSync(cssPath, orig);
-    }
-
-    await p.evaluate(async () => { const r = await navigator.serviceWorker.getRegistration(); await r.update(); });
-    let sawUpdateFound = false;
-    for (let i = 0; i < 30 && !sawUpdateFound; i++) {
-      await new Promise((r) => setTimeout(r, 500));
-      sawUpdateFound = await p.evaluate(() => !document.getElementById('banner').hidden);
-    }
-    ok('a real second build triggers the update banner', sawUpdateFound, 'timed out waiting for banner');
-
-    if (sawUpdateFound) {
-      const navP = p.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: 15000 }).catch(() => null);
-      await p.evaluate(() => document.getElementById('upd') && document.getElementById('upd').click());
-      await navP;
-      await new Promise((r) => setTimeout(r, 1500));
-      const second = await p.evaluate(async () => {
-        const keys = await caches.keys();
-        return { build: document.body.dataset.build, keys };
-      });
-      ok('reload happens via controllerchange and the build hash actually changes',
-        second.build !== first.build, first.build + ' -> ' + second.build);
-      ok('the old cache is gone after activation, only the new one remains',
-        second.keys.length === 1 && second.keys[0] !== first.keys[0], second.keys.join(','));
-    }
     await p.close();
   }
 
@@ -1269,7 +1913,8 @@ async function main() {
   }
 
   await browser.close();
-  server.kill();
+  await stopServer(server);
+  await stopServer(instrServer);
 
   // ---- final proof of zero side effects ----------------------------------
   // Re-hash the COMMITTED production output and compare against the snapshot

@@ -1,10 +1,15 @@
 # Validation
 
-162 automated browser checks, 0 failures, run against a private temp-workspace
-build of `docs/`, using headless Chrome via `puppeteer`. The suite never
-builds into or touches the committed `docs/` or `route-board-offline.html` —
-see "Third pass" immediately below for why that distinction now exists and is
-tested for directly.
+**Core/UI suite: 250 checks, 0 failures.**
+**Isolated service-worker integration suite: 15 checks × 3 consecutive runs, 0 failures.**
+
+Two suites, deliberately. Counts below are stated as *assertions*, not
+scenarios: one scenario often carries several assertions, and earlier reports
+in this project conflated the two.
+
+Both suites run against private temporary workspaces using headless Chrome via
+`puppeteer`. Neither builds into nor touches the committed `docs/` or
+`route-board-offline.html`; that is asserted directly, for the whole repository.
 
 **Headless Chrome is not Safari.** Nothing here is evidence of physical iPhone
 behaviour. See "Device-dependent" at the end, and use `DEVICE-CHECKLIST.md`
@@ -47,6 +52,90 @@ km, and says so; restarting after Stop correctly re-frames as a new first fix.
 This is the third correction pass. Each pass is recorded rather than
 overwritten, because the defects found and fixed are as much evidence of what
 to trust as the passing checks are.
+
+## Fifth pass: field-clarity release
+
+### Check-count reconciliation (assertions, computed not estimated)
+
+| bucket | assertions |
+|---|---:|
+| marker classification styling | 19 |
+| route-start qualifier | 12 |
+| toolbar tooltips | 33 |
+| Info legend | 7 |
+| notification priority | 15 |
+| **new this release** | **86** |
+| pre-existing baseline | 164 |
+| **core/UI total** | **250** |
+
+The baseline suite had 162 assertions. The pre-existing bucket now reads 164
+because the service-worker *update handshake* moved out to `test-sw.mjs` while
+install and offline coverage stayed, and the remaining install/offline
+assertions were restated slightly more explicitly. No pre-existing coverage was
+dropped: the SW update assertions are now 15 assertions in the isolated suite,
+run three times.
+
+### Test-harness defects found and fixed (not application defects)
+
+1. **A verified orphaned server.** `port=8099 pid=584 python3 .../serve.py`
+   survived a crashed run because `server.kill()` sat only on the success path.
+   A later server then failed to bind (`OSError: Address already in use`) while
+   the orphan kept answering, so pages silently loaded a *stale build*. Only
+   that verified process was terminated. Both suites now take an OS-assigned
+   port and prove server identity with a UUID served at `/__test-run-id` and as
+   `X-RB-Run-Id` before any browser opens; readiness is proven identity, not
+   "something answered".
+2. **A vacuously-passing assertion.** The SW update test polled
+   `!banner.hidden`, which the "No background map" notice also satisfies, so it
+   matched the wrong banner and never clicked the update control. It had been
+   passing without exercising the mechanism.
+3. **A duplicated test section.** An insertion had run twice across passes; the
+   duplicate loaded the un-instrumented origin and threw.
+4. **Tests that threw instead of asserting.** Under mutation, a destroyed
+   control produced `TypeError: Cannot set properties of null`, aborting the run
+   before any failure was recorded — and a `grep -c "^ FAIL"` then read zero.
+   All notification assertions are now null-safe, so a mutation produces named
+   failures and a complete summary.
+5. **Browser-lifecycle/test-isolation nondeterminism.** The SW update handshake
+   failed only after ~25 page create/close cycles in a shared browser. Isolated
+   in a clean browser it completes in ~1.5s. Bisection identified accumulated
+   page cycles as the trigger; the internal Chromium mechanism was **not**
+   established, and is not claimed. The remedy is isolation, not a fix.
+
+### Confirmed UI notification-priority defect (authorised, fixed)
+
+Reproduced against unprotected production code: with the update prompt showing
+(`upd:true, connected:true`), the five-second no-map notice overwrote
+`#banner.innerHTML`, leaving `upd:false` and `clickStillWorks:false`. Impact: a
+rider on weak signal loses the Reload control with no recovery but a manual
+reload. **Classified as a UI notification-priority defect, not a service-worker
+defect** — `src/sw.js` is byte-identical to the committed version.
+
+Fix: two ranks (`info: 0`, `update: 10`). A lower-ranked notice never overwrites
+a live higher-ranked one; it is held in a single slot (most recent wins) and
+shown when the higher-ranked notice is dismissed. Not a queue, not a framework.
+
+### Negative tests (mutation applied to a temporary project copy, never `src/`)
+
+| mutation | exit | section reached | exceptions | result |
+|---|---|---|---|---|
+| marker styling → category-only | 1 | yes | 0 | 12 named failures |
+| route-start qualifier suppressed | 1 | yes | 0 | 2 named failures |
+| tooltip text hardcoded | 1 | yes | 0 | 1 named failure |
+| notification priority guard removed | 1 | yes | 0 | **6 named failures**, 245 checks |
+| pending-notice retention removed | 1 | yes | 0 | **3 named failures**, 250 checks |
+
+Each mutation was verified syntactically valid and otherwise unchanged, and the
+real repository was confirmed untouched.
+
+### Production API surface
+
+`RB.banner()` was briefly exposed for testing and has been **removed**: a
+publicly callable UI-mutation hook has no diagnostic value and would let any
+script overwrite a live update prompt. Production exposes read-only
+`RB.bannerState()`. Tests drive the genuine `banner()` through an instrumented
+temporary build that is never shipped, and separately assert that the
+production call sites are tagged `"info"` and `"update"`.
 
 ## Third pass: a reproducibility defect in the test suite itself
 

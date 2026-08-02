@@ -14,7 +14,7 @@
 <link rel="stylesheet" href="leaflet.css">
 <link rel="stylesheet" href="app.css">
 </head>
-<body data-standalone="0" data-base="/routeboard/" data-build="172db29cea26">
+<body data-standalone="0" data-base="/routeboard/" data-build="1798d171ac2c">
 
 <div id="app">
   <div id="map" role="application" aria-label="Route map"></div>
@@ -22,11 +22,11 @@
   <div id="tools">
     <button class="tool" id="t-loc" aria-pressed="false" aria-label="Find my location">
       <span aria-hidden="true">◎</span></button>
-    <button class="tool" id="t-pin" aria-label="Set position to map centre">
+    <button class="tool" id="t-pin" aria-label="Set position at map centre">
       <span aria-hidden="true">⊕</span></button>
-    <button class="tool" id="t-fit" aria-label="Zoom to whole route">
+    <button class="tool" id="t-fit" aria-label="Zoom to the whole route">
       <span aria-hidden="true">⤢</span></button>
-    <button class="tool" id="t-layers" aria-label="Basemap" aria-expanded="false">
+    <button class="tool" id="t-layers" aria-label="Choose basemap" aria-expanded="false">
       <span aria-hidden="true">▤</span></button>
   </div>
 
@@ -52,6 +52,8 @@
           <button class="btn ghost" id="pos-stop" hidden>Stop GPS</button>
         </div>
         <p id="pos-msg" class="msg" role="status" aria-live="polite" hidden></p>
+        <p id="pos-qual" class="qual" hidden>From route start — set your position for
+          relevant results.</p>
         <ul id="ahead" class="ahead"></ul>
       </section>
 
@@ -64,6 +66,8 @@
 
       <section class="panel" data-panel="ahead">
         <p class="eyebrow">Next along the route</p>
+        <p id="ahead-qual" class="qual" hidden>From route start — set your position for
+          relevant results.</p>
         <ul id="next-list" class="ahead"></ul>
         <p class="note">Distances ahead are measured <b>along the route</b>.
           “Off route” is a straight-line perpendicular distance to the route
@@ -102,7 +106,9 @@
       </section>
 
       <section class="panel" data-panel="info" hidden>
-        <p class="eyebrow">Data</p>
+        <p class="eyebrow">Legend</p>
+        <div id="legend"></div>
+        <p class="eyebrow" style="margin-top:18px">Data</p>
         <div id="info"></div>
         <button class="btn" id="diag">Copy diagnostic report</button>
         <pre id="diagout" hidden tabindex="0"></pre>
