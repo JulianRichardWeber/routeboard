@@ -2604,6 +2604,236 @@ async function main() {
     await p.close();
   }
 
+  /* ===================== 7. category preference persistence =====================
+     Real-browser integration coverage for the CP2/CP3 category-preference
+     feature: seeds localStorage before the app boots, drives the actual
+     #cats checkboxes, reloads the actual page, and reads the existing
+     RB.report() diagnostics -- no mirrored/duplicated persistence logic. */
+  {
+    const KEY = 'routeboard:categoryPrefs';
+    async function seeded(setupFn, ...args) {
+      const p = await newPage({ width: 420, height: 912 }, true);
+      let seedScriptId = null;
+      if (setupFn) {
+        const installed = await p.evaluateOnNewDocument(setupFn, ...args);
+        seedScriptId = installed.identifier;
+      }
+      await p.goto(URL, { waitUntil: 'networkidle0' });
+      if (seedScriptId) await p.removeScriptToEvaluateOnNewDocument(seedScriptId);
+      return p;
+    }
+    async function diag(p) {
+      return p.evaluate(() => JSON.parse(window.RB.report().replace(/^ROUTE BOARD DIAGNOSTIC\n/, '')));
+    }
+    async function checkedBoxes(p) {
+      return p.evaluate(() => [...document.querySelectorAll('#cats input[type=checkbox]')]
+        .filter((i) => i.checked).map((i) => i.id.replace('cat-', '')).sort());
+    }
+
+    // 1. first-use default is exactly camping + water
+    {
+      const p = await seeded((k) => localStorage.removeItem(k), KEY);
+      const d = await diag(p);
+      ok('7.1 first-use enabledCategories is exactly camping+water',
+        JSON.stringify(d.enabledCategories.slice().sort()) === JSON.stringify(['camping', 'water']),
+        JSON.stringify(d.enabledCategories));
+      ok('7.1 first-use categoryPrefsSource is "default"', d.categoryPrefsSource === 'default', d.categoryPrefsSource);
+      const boxes = await checkedBoxes(p);
+      ok('7.1 real #cats checkboxes match default (camping, water only)', boxes.join(',') === 'camping,water', boxes.join(','));
+      await p.close();
+    }
+
+    // 2. saved non-default selection restored, incl. under blocked tile/network requests (14)
+    {
+      const p = await seeded((k, v) => localStorage.setItem(k, v), KEY, JSON.stringify({ v: 1, categories: ['food', 'bike'] }));
+      const d = await diag(p);
+      ok('7.2 saved non-default categories restored',
+        JSON.stringify(d.enabledCategories.slice().sort()) === JSON.stringify(['bike', 'food']), JSON.stringify(d.enabledCategories));
+      ok('7.2 categoryPrefsSource is "saved"', d.categoryPrefsSource === 'saved', d.categoryPrefsSource);
+      const boxes = await checkedBoxes(p);
+      ok('7.2 real checkboxes reflect saved selection', boxes.join(',') === 'bike,food', boxes.join(','));
+      ok('7.14 saved prefs restore correctly with tile/basemap requests blocked (no unexpected page errors)',
+        p._errs.length === 0, p._errs.join(' | '));
+      await p.close();
+    }
+
+    // 3. explicitly saved empty selection remains valid
+    {
+      const p = await seeded((k, v) => localStorage.setItem(k, v), KEY, JSON.stringify({ v: 1, categories: [] }));
+      const d = await diag(p);
+      ok('7.3 saved empty selection stays empty', d.enabledCategories.length === 0, JSON.stringify(d.enabledCategories));
+      ok('7.3 saved empty selection source is "saved"', d.categoryPrefsSource === 'saved', d.categoryPrefsSource);
+      const boxes = await checkedBoxes(p);
+      ok('7.3 no real checkboxes checked for empty selection', boxes.length === 0, boxes.join(','));
+      const n = await p.evaluate(() => (window.RB.poiLayer().getLayers() || []).length);
+      ok('7.3 map renders zero POI markers for empty category selection', n === 0, String(n));
+      await p.close();
+    }
+
+    // 4 + defect check: checkbox change persists after reload, and source flips
+    //   to "saved" IMMEDIATELY on first save (not left at "default").
+    {
+      const p = await seeded((k) => localStorage.removeItem(k), KEY);
+      const before = await diag(p);
+      ok('7.4 pre-condition: starts from "default"', before.categoryPrefsSource === 'default', before.categoryPrefsSource);
+      await p.evaluate(() => { document.getElementById('handle').click(); document.querySelector('[data-tab="layers"]').click(); });
+      await p.evaluate(() => document.getElementById('cat-food').click());
+      const mid = await diag(p);
+      ok('7.4/defect after first user save, categoryPrefsSource is immediately "saved" (not left at "default")',
+        mid.categoryPrefsSource === 'saved', mid.categoryPrefsSource);
+      await p.reload({ waitUntil: 'networkidle0' });
+      const after = await diag(p);
+      ok('7.4 checkbox change persists after reload',
+        after.enabledCategories.indexOf('food') >= 0 && after.enabledCategories.indexOf('camping') >= 0, JSON.stringify(after.enabledCategories));
+      ok('7.4 categoryPrefsSource remains "saved" after reload', after.categoryPrefsSource === 'saved', after.categoryPrefsSource);
+      await p.close();
+    }
+
+    // 5. deterministic saved ordering, independent of click order
+    {
+      const p = await seeded((k) => localStorage.removeItem(k), KEY);
+      await p.evaluate(() => { document.getElementById('handle').click(); document.querySelector('[data-tab="layers"]').click(); });
+      await p.evaluate(() => document.getElementById('cat-water').click());
+      await p.evaluate(() => document.getElementById('cat-rail').click());
+      await p.evaluate(() => document.getElementById('cat-money').click());
+      const raw = await p.evaluate((k) => localStorage.getItem(k), KEY);
+      const parsed = JSON.parse(raw);
+      ok('7.5 saved category order is deterministic (matches CATORDER, not click order)',
+        JSON.stringify(parsed.categories) === JSON.stringify(['camping', 'money', 'rail']), JSON.stringify(parsed.categories));
+      await p.close();
+    }
+
+    // 6. malformed JSON falls back
+    {
+      const p = await seeded((k) => localStorage.setItem(k, '{not json'), KEY);
+      const d = await diag(p);
+      ok('7.6 malformed JSON falls back to camping+water',
+        d.categoryPrefsSource === 'fallback' && JSON.stringify(d.enabledCategories.slice().sort()) === JSON.stringify(['camping', 'water']),
+        d.categoryPrefsSource + ' ' + JSON.stringify(d.enabledCategories));
+      await p.close();
+    }
+
+    // 7. unsupported schema version falls back
+    {
+      const p = await seeded((k, v) => localStorage.setItem(k, v), KEY, JSON.stringify({ v: 2, categories: ['food'] }));
+      const d = await diag(p);
+      ok('7.7 unsupported schema version falls back',
+        d.categoryPrefsSource === 'fallback' && JSON.stringify(d.enabledCategories.slice().sort()) === JSON.stringify(['camping', 'water']),
+        d.categoryPrefsSource);
+      await p.close();
+    }
+
+    // 8. wrong value types fall back
+    {
+      const p = await seeded((k, v) => localStorage.setItem(k, v), KEY, JSON.stringify({ v: 1, categories: [1, 2, 3] }));
+      const d = await diag(p);
+      ok('7.8 wrong value types fall back',
+        d.categoryPrefsSource === 'fallback' && JSON.stringify(d.enabledCategories.slice().sort()) === JSON.stringify(['camping', 'water']),
+        d.categoryPrefsSource);
+      await p.close();
+    }
+
+    // 9. mixed known/unknown: unknowns dropped, known kept
+    {
+      const p = await seeded((k, v) => localStorage.setItem(k, v), KEY, JSON.stringify({ v: 1, categories: ['food', 'bogus', 'water'] }));
+      const d = await diag(p);
+      ok('7.9 mixed known/unknown keeps known, ignores unknown',
+        d.categoryPrefsSource === 'saved' && JSON.stringify(d.enabledCategories.slice().sort()) === JSON.stringify(['food', 'water']),
+        JSON.stringify(d.enabledCategories));
+      await p.close();
+    }
+
+    // 10. unknown-only non-empty falls back
+    {
+      const p = await seeded((k, v) => localStorage.setItem(k, v), KEY, JSON.stringify({ v: 1, categories: ['bogus1', 'bogus2'] }));
+      const d = await diag(p);
+      ok('7.10 unknown-only identifiers fall back to camping+water',
+        d.categoryPrefsSource === 'fallback' && JSON.stringify(d.enabledCategories.slice().sort()) === JSON.stringify(['camping', 'water']),
+        d.categoryPrefsSource);
+      await p.close();
+    }
+
+    // 11. storage read exception
+    {
+      const p = await newPage({ width: 420, height: 912 }, true);
+      await p.evaluateOnNewDocument((k) => {
+        const orig = Storage.prototype.getItem;
+        Storage.prototype.getItem = function (key) {
+          if (key === k) throw new DOMException('blocked', 'SecurityError');
+          return orig.call(this, key);
+        };
+      }, KEY);
+      await p.goto(URL, { waitUntil: 'networkidle0' });
+      const d = await diag(p);
+      ok('7.11 read exception falls back to camping+water without blocking startup',
+        JSON.stringify(d.enabledCategories.slice().sort()) === JSON.stringify(['camping', 'water']), JSON.stringify(d.enabledCategories));
+      ok('7.11 diagnostics classify the storage error as "read"', d.categoryPrefsStorageError === 'read', d.categoryPrefsStorageError);
+      await p.close();
+    }
+
+    // 12. storage write exception
+    {
+      const p = await newPage({ width: 420, height: 912 }, true);
+      await p.evaluateOnNewDocument(() => {
+        Storage.prototype.setItem = function () { throw new DOMException('quota', 'QuotaExceededError'); };
+      });
+      await p.goto(URL, { waitUntil: 'networkidle0' });
+      await p.evaluate(() => { document.getElementById('handle').click(); document.querySelector('[data-tab="layers"]').click(); });
+      await p.evaluate(() => document.getElementById('cat-food').click());
+      const d = await diag(p);
+      ok('7.12 write exception is classified without throwing to the page', d.categoryPrefsStorageError === 'write', d.categoryPrefsStorageError);
+      ok('7.12 in-memory selection still reflects the click despite the failed save',
+        d.enabledCategories.indexOf('food') >= 0, JSON.stringify(d.enabledCategories));
+      ok('7.12 no uncaught page errors from the write failure', p._errs.length === 0, p._errs.join(' | '));
+      await p.close();
+    }
+
+    // 13. no repeated storage access once the broken-storage latch is set
+    {
+      const p = await newPage({ width: 420, height: 912 }, true);
+      await p.evaluateOnNewDocument(() => {
+        window.__getItemCalls = 0;
+        Storage.prototype.getItem = function () { window.__getItemCalls++; throw new Error('boom'); };
+      });
+      await p.goto(URL, { waitUntil: 'networkidle0' });
+      await p.evaluate(() => { document.getElementById('handle').click(); document.querySelector('[data-tab="layers"]').click(); });
+      await p.evaluate(() => document.getElementById('cat-food').click());
+      const calls = await p.evaluate(() => window.__getItemCalls);
+      ok('7.13 broken storage is read at most once per session (latch prevents repeated access)', calls === 1, String(calls));
+      await p.close();
+    }
+
+    // 15. Ahead search is independent of which categories are visible/hidden
+    {
+      const p = await seeded((k, v) => localStorage.setItem(k, v), KEY, JSON.stringify({ v: 1, categories: ['bike'] }));
+      const d = await diag(p);
+      ok('7.15 pre-condition: camping/water are hidden this run',
+        d.enabledCategories.indexOf('camping') < 0 && d.enabledCategories.indexOf('water') < 0, JSON.stringify(d.enabledCategories));
+      const tentLine = await p.evaluate(() => {
+        const items = [...document.querySelectorAll('#next-list li')];
+        const li = items.find((el) => el.textContent.indexOf('Tent pitch') >= 0);
+        return li ? li.textContent.trim() : null;
+      });
+      ok('7.15 Ahead "Tent pitch" result still found despite camping category being hidden',
+        !!tentLine && tentLine.indexOf('none ahead') < 0, tentLine);
+      const campingOnMap = await p.evaluate(() => window.RB.data.pois.filter((x) => x.c === 'camping').length > 0);
+      ok('7.15 camping POIs remain present in the underlying data while hidden from the visible layer', campingOnMap, String(campingOnMap));
+      await p.close();
+    }
+
+    // 16. diagnostics report is internally consistent
+    {
+      const p = await seeded((k, v) => localStorage.setItem(k, v), KEY, JSON.stringify({ v: 1, categories: ['camping', 'health'] }));
+      const d = await diag(p);
+      const boxes = await checkedBoxes(p);
+      ok('7.16 diagnostics enabledCategories matches the real checked checkboxes',
+        JSON.stringify(d.enabledCategories.slice().sort()) === JSON.stringify(boxes), JSON.stringify(d.enabledCategories) + ' vs ' + boxes.join(','));
+      ok('7.16 diagnostics reports schema version 1', d.categoryPrefsSchemaVersion === 1, String(d.categoryPrefsSchemaVersion));
+      ok('7.16 diagnostics storage error is null on a clean successful load', d.categoryPrefsStorageError === null, String(d.categoryPrefsStorageError));
+      await p.close();
+    }
+  }
+
   await browser.close();
   await stopServer(server);
   await stopServer(instrServer);

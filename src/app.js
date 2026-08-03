@@ -183,8 +183,102 @@
   let lastGpsFixAccuracy = null;   // metres, from the most recent valid GPS fix
   let lastGpsFixTime = null;       // ISO string, from the most recent valid GPS fix
   let profPin = null, activeTab = "ahead";
-  const enabled = new Set(["camping", "water", "food", "bike"]);
+  // Populated in boot(), once D (and therefore valid category ids) exists --
+  // see loadCategoryPrefs(). Starts empty so nothing here silently guesses.
+  const enabled = new Set();
   let maxOff = 3000;
+
+  /* ---------------- category preferences: storage + fallback ----------
+     One namespaced, versioned localStorage object holds the user's category
+     selection. Every failure mode (missing key, malformed JSON, unsupported
+     schema version, wrong value types, unknown-only identifiers, a read or
+     write exception) must degrade to a safe default rather than block
+     startup -- see loadCategoryPrefs() below, which is the only place this
+     logic lives. */
+  const CAT_PREFS_KEY = "routeboard:categoryPrefs";
+  const CAT_PREFS_VERSION = 1;
+  const DEFAULT_CATEGORIES = ["camping", "water"];
+
+  // Diagnostics-only state, never used to drive behaviour.
+  let catPrefsSource = "default";       // "default" | "saved" | "fallback"
+  let catPrefsStorageError = null;      // null | "unavailable" | "read" | "write"
+  // Once a storage access throws we stop touching it for the rest of the
+  // session -- a broken localStorage (private mode quota, disabled API) is
+  // broken for every subsequent call too, so retrying just repeats the cost
+  // and the failure for no benefit.
+  let catPrefsStorageBroken = false;
+
+  function safeStorageGet(key) {
+    if (catPrefsStorageBroken) return undefined;
+    try {
+      if (typeof window.localStorage === "undefined" || window.localStorage === null) {
+        catPrefsStorageBroken = true;
+        catPrefsStorageError = "unavailable";
+        return undefined;
+      }
+      return window.localStorage.getItem(key);
+    } catch (e) {
+      catPrefsStorageBroken = true;
+      catPrefsStorageError = "read";
+      return undefined;
+    }
+  }
+  function safeStorageSet(key, value) {
+    if (catPrefsStorageBroken) return false;
+    try {
+      window.localStorage.setItem(key, value);
+      return true;
+    } catch (e) {
+      catPrefsStorageBroken = true;
+      catPrefsStorageError = "write";
+      return false;
+    }
+  }
+  // Valid category identifiers are derived from the loaded data, never
+  // hardcoded, so a data update can never leave a stale id silently valid.
+  function validCategoryIds() {
+    return Object.keys((D && D.classes && D.classes.category) || {});
+  }
+  function defaultCategorySet(validIds) {
+    return new Set(DEFAULT_CATEGORIES.filter((c) => validIds.indexOf(c) >= 0));
+  }
+  function loadCategoryPrefs() {
+    const validIds = validCategoryIds();
+    const raw = safeStorageGet(CAT_PREFS_KEY);
+    if (raw === undefined) {
+      // Either storage is unavailable/threw (catPrefsStorageError already
+      // set), or -- impossible here since safeStorageGet only returns
+      // undefined on those paths, not on a normal missing key (that's null).
+      catPrefsSource = "fallback";
+      return defaultCategorySet(validIds);
+    }
+    if (raw === null) {
+      catPrefsSource = "default";           // genuine first use: nothing saved yet
+      return defaultCategorySet(validIds);
+    }
+    let parsed;
+    try { parsed = JSON.parse(raw); }
+    catch (e) { catPrefsSource = "fallback"; return defaultCategorySet(validIds); }
+
+    const categoriesOk = parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      && parsed.v === CAT_PREFS_VERSION && Array.isArray(parsed.categories)
+      && parsed.categories.every((x) => typeof x === "string");
+    if (!categoriesOk) { catPrefsSource = "fallback"; return defaultCategorySet(validIds); }
+
+    const known = parsed.categories.filter((c) => validIds.indexOf(c) >= 0);
+    if (parsed.categories.length > 0 && known.length === 0) {
+      // unknown-only, non-empty: fall back rather than trust nothing we recognise
+      catPrefsSource = "fallback";
+      return defaultCategorySet(validIds);
+    }
+    catPrefsSource = "saved";               // includes the intentionally-empty case
+    return new Set(known);
+  }
+  function saveCategoryPrefs(set) {
+    const ids = CATORDER.filter((c) => set.has(c));   // deterministic order
+    const ok = safeStorageSet(CAT_PREFS_KEY, JSON.stringify({ v: CAT_PREFS_VERSION, categories: ids }));
+    if (ok) catPrefsSource = "saved";
+  }
 
   const CATCOLOR = {
     camping: "#2A7148", shelter: "#5C8F72", water: "#1462A8", food: "#B0851A",
@@ -338,6 +432,7 @@
   /* ---------------- boot ---------------- */
   function boot(data) {
     D = data;
+    loadCategoryPrefs().forEach((c) => enabled.add(c));
     const pts = decodePoly(D.route.poly, 5);
     ELE = decodeInts(D.route.ele);
     RI = new RouteIndex(pts, D.route.cum ? decodeInts(D.route.cum) : null);
@@ -714,6 +809,7 @@
         + '<span class="c num">' + counts[c] + "</span>";
       row.querySelector("input").addEventListener("change", (e) => {
         if (e.target.checked) enabled.add(c); else enabled.delete(c);
+        saveCategoryPrefs(enabled);
         drawPois();
       });
       wrap.appendChild(row);
@@ -897,9 +993,13 @@
   // Reachable combinations only (enforced by the transition functions below,
   // never by post-hoc validation):
   //   unset  + idle | acquiring | error
-  //   manual + idle | acquiring | error
-  //   held   + idle | acquiring | error
+  //   manual + idle | acquiring
+  //   held   + idle | acquiring
   //   gps    + tracking                    (the only lifecycle "gps" can pair with)
+  //
+  // Note: a GPS failure while manual/held is active does NOT reach "error" --
+  // it reverts gpsLifecycle to "idle" (see below) and is instead surfaced via
+  // currentGeoError, so manual/held never pairs with "error" here.
   //
   // gpsLifecycle becomes "error" ONLY when posSource is (or becomes) "unset" --
   // a failure while a manual/held position exists reverts lifecycle to "idle"
@@ -1582,6 +1682,19 @@
       distanceSource: RI.cumSource,
       pois: D.pois.length,
       basemap: diag.basemap, tilesLoaded: tileOK,
+      // ---- category preferences ---------------------------------------
+      // enabledCategories: the set actually in effect right now. source
+      // says how it got there: "default" (nothing saved / first use),
+      // "saved" (valid stored selection, possibly empty on purpose), or
+      // "fallback" (stored data existed but was unusable -- malformed
+      // JSON, wrong schema version, wrong value types, or only unknown
+      // identifiers -- so camping+water was substituted). storageError is
+      // a non-sensitive classification of the last storage failure, if
+      // any; it does not include any stored content.
+      enabledCategories: CATORDER.filter((c) => enabled.has(c)),
+      categoryPrefsSource: catPrefsSource,
+      categoryPrefsSchemaVersion: CAT_PREFS_VERSION,
+      categoryPrefsStorageError: catPrefsStorageError,
       ascentSmoothed: diag.ascentSmoothed, ascentRaw: diag.ascentRaw,
       // ---- position diagnostics -------------------------------------
       // positionSource and gpsLifecycle are the two REAL, independent fields
