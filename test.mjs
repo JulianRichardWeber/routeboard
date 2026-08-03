@@ -24,7 +24,7 @@ const BASE_PATH = '/routeboard/';
 // Ports are assigned by the OS and the server's identity is verified before
 // use. A fixed port let an orphan from a crashed run keep answering while the
 // new server failed to bind -- observed, and the reason for this change.
-let URL = null, INSTR_URL = null;
+let URL = null, INSTR_URL = null, INSTR_INSET_URL = null;
 
 // --- content hashing, used to prove the suite has zero side effects on the
 // committed production output ---
@@ -229,13 +229,34 @@ async function main() {
     writeFileSync(f, patched);
   }
 
+  // A second instrumented variant, additionally patched to simulate a
+  // non-zero iOS safe-area-inset-bottom (e.g. an iPhone's home indicator)
+  // -- something this sandboxed Chrome never reports on its own, and the
+  // exact condition CP4-v2 issue 2 needed real coverage for. Used ONLY by
+  // the safe-area drag-coordinate tests below; otherwise identical to
+  // INSTR (it inherits the same position/banner test hooks for free).
+  const INSTR_INSET = join(WORK, 'instrumented-inset');
+  execSync(`cp -R "${INSTR}" "${INSTR_INSET}"`);
+  {
+    const SIMULATED_INSET_PX = 34;
+    const f = join(INSTR_INSET, 'app.css');
+    const src = readFileSync(f, 'utf8');
+    const marker = 'env(safe-area-inset-bottom,0px)';
+    if (src.indexOf(marker) < 0) throw new Error('safe-area-inset CSS anchor missing');
+    writeFileSync(f, src.split(marker).join(SIMULATED_INSET_PX + 'px'));
+  }
+
   const server = await startServer(join(WORK, 'docs'));
   await verifyServer(server);
   URL = server.origin + BASE_PATH;
   const instrServer = await startServer(INSTR);
   await verifyServer(instrServer);
   INSTR_URL = instrServer.origin + BASE_PATH;
-  console.log(`servers: main ${server.port}, instrumented ${instrServer.port}`);
+  const instrInsetServer = await startServer(INSTR_INSET);
+  await verifyServer(instrInsetServer);
+  INSTR_INSET_URL = instrInsetServer.origin + BASE_PATH;
+  console.log(`servers: main ${server.port}, instrumented ${instrServer.port}, `
+    + `instrumented-inset ${instrInsetServer.port}`);
 
   const { puppeteer, executablePath } = await resolveLauncher();
   const browser = await puppeteer.launch({
@@ -2834,9 +2855,557 @@ async function main() {
     }
   }
 
+  /* ===================== 8. mobile bottom-sheet drag gesture =====================
+     Real-browser coverage for CP4: drives the actual #handle element with
+     genuine touch input (page.touchscreen) for the primary drag paths, and
+     targeted synthetic PointerEvents (dispatched directly on #handle) only
+     for pointercancel / lostpointercapture / a second concurrent pointer --
+     scenarios Puppeteer's touchscreen API has no way to produce via a
+     single real touch sequence. No mirrored/duplicated gesture logic. */
+  {
+    async function handleRect(p) {
+      return p.evaluate(() => {
+        const r = document.getElementById('handle').getBoundingClientRect();
+        return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+      });
+    }
+    async function sheetState(p) {
+      return p.evaluate(() => ({
+        open: document.getElementById('sheet').dataset.open,
+        ariaExpanded: document.getElementById('handle').getAttribute('aria-expanded'),
+        inlineTransform: document.getElementById('sheet').style.transform,
+      }));
+    }
+    async function travelPx(p) {
+      return p.evaluate(() => {
+        const s = document.getElementById('sheet'), h = document.getElementById('handle');
+        return Math.max(1, s.offsetHeight - h.offsetHeight);
+      });
+    }
+    async function dispatchSyntheticPointerSeq(p, seq) {
+      return p.evaluate((seq) => {
+        const el = document.getElementById('handle');
+        seq.forEach((s) => el.dispatchEvent(new PointerEvent(s.type, Object.assign(
+          { bubbles: true, cancelable: true, pointerType: 'touch', isPrimary: true }, s.opts))));
+      }, seq);
+    }
+    const settle = () => new Promise((r) => setTimeout(r, 250));
+
+    // 8.1 existing tap opens and closes (regression)
+    {
+      const p = await newPage({ width: 420, height: 844 }, true);
+      await p.goto(URL, { waitUntil: 'networkidle0' });
+      let s = await sheetState(p);
+      ok('8.1 sheet starts collapsed on mobile', s.open === '0', JSON.stringify(s));
+      await p.evaluate(() => document.getElementById('handle').click());
+      s = await sheetState(p);
+      ok('8.1 tap opens the sheet', s.open === '1' && s.ariaExpanded === 'true', JSON.stringify(s));
+      await p.evaluate(() => document.getElementById('handle').click());
+      s = await sheetState(p);
+      ok('8.1 tap closes the sheet again', s.open === '0' && s.ariaExpanded === 'false', JSON.stringify(s));
+      ok('8.1 no page errors from tap toggling', p._errs.length === 0, p._errs.join(' | '));
+      await p.close();
+    }
+
+    // 8.2 upward drag opens (starting closed); drag visibly follows the pointer
+    {
+      const p = await newPage({ width: 420, height: 844 }, true);
+      await p.goto(URL, { waitUntil: 'networkidle0' });
+      const travel = await travelPx(p);
+      const { x, y } = await handleRect(p);
+      await p.touchscreen.touchStart(x, y);
+      await p.touchscreen.touchMove(x, y - 40);
+      const midDrag = await sheetState(p);
+      ok('8.2 mid-drag: sheet gets a live inline transform following the pointer',
+        /translateY/.test(midDrag.inlineTransform), JSON.stringify(midDrag));
+      await p.touchscreen.touchMove(x, y - Math.round(travel * 0.6));
+      await p.touchscreen.touchEnd();
+      await settle();
+      const after = await sheetState(p);
+      ok('8.2 upward drag opens the sheet', after.open === '1' && after.ariaExpanded === 'true', JSON.stringify(after));
+      ok('8.2 no leftover inline transform after settling', after.inlineTransform === '', JSON.stringify(after));
+      ok('8.2 no page errors during the drag', p._errs.length === 0, p._errs.join(' | '));
+      await p.close();
+    }
+
+    // 8.3 downward drag closes (starting open); completed drag does not double-toggle
+    {
+      const p = await newPage({ width: 420, height: 844 }, true);
+      await p.goto(URL, { waitUntil: 'networkidle0' });
+      await p.evaluate(() => document.getElementById('handle').click());
+      await settle();  // begin the drag from the stable open endpoint, not mid-transition
+      let s = await sheetState(p);
+      ok('8.3 pre-condition: sheet is open', s.open === '1', JSON.stringify(s));
+      const travel = await travelPx(p);
+      const { x, y } = await handleRect(p);
+      await p.touchscreen.touchStart(x, y);
+      await p.touchscreen.touchMove(x, y + Math.round(travel * 0.6));
+      await p.touchscreen.touchEnd();
+      await settle();
+      s = await sheetState(p);
+      ok('8.3 downward drag closes the sheet', s.open === '0' && s.ariaExpanded === 'false', JSON.stringify(s));
+      await settle();   // give any trailing synthetic click every chance to fire
+      const after = await sheetState(p);
+      ok('8.3 completed drag does not double-toggle via a trailing click', after.open === '0', JSON.stringify(after));
+      ok('8.3 no page errors', p._errs.length === 0, p._errs.join(' | '));
+      await p.close();
+    }
+
+    // 8.4 short vertical movement does not accidentally toggle
+    {
+      const p = await newPage({ width: 420, height: 844 }, true);
+      await p.goto(URL, { waitUntil: 'networkidle0' });
+      const travel = await travelPx(p);
+      const { x, y } = await handleRect(p);
+      await p.touchscreen.touchStart(x, y);
+      await p.touchscreen.touchMove(x, y - Math.round(travel * 0.15));   // past MOVE_THRESHOLD, under commit
+      await p.touchscreen.touchEnd();
+      await settle();
+      let s = await sheetState(p);
+      ok('8.4 sub-commit vertical drag snaps back without toggling', s.open === '0', JSON.stringify(s));
+      await p.touchscreen.touchStart(x, y);
+      await p.touchscreen.touchMove(x, y - 3);                          // under MOVE_THRESHOLD: an ordinary tap
+      await p.touchscreen.touchEnd();
+      await settle();
+      s = await sheetState(p);
+      ok('8.4 sub-threshold jitter is treated as an ordinary tap', s.open === '1', JSON.stringify(s));
+      ok('8.4 no page errors', p._errs.length === 0, p._errs.join(' | '));
+      await p.close();
+    }
+
+    // 8.5 predominantly horizontal movement does not toggle
+    {
+      const p = await newPage({ width: 420, height: 844 }, true);
+      await p.goto(URL, { waitUntil: 'networkidle0' });
+      const { x, y } = await handleRect(p);
+      await p.touchscreen.touchStart(x, y);
+      await p.touchscreen.touchMove(x + 120, y + 8);
+      await p.touchscreen.touchMove(x + 180, y + 10);
+      await p.touchscreen.touchEnd();
+      await settle();
+      const s = await sheetState(p);
+      ok('8.5 predominantly horizontal movement does not toggle the sheet', s.open === '0', JSON.stringify(s));
+      ok('8.5 no page errors', p._errs.length === 0, p._errs.join(' | '));
+      await p.close();
+    }
+
+    // 8.6 pointercancel restores a stable state
+    {
+      const p = await newPage({ width: 420, height: 844 }, true);
+      await p.goto(URL, { waitUntil: 'networkidle0' });
+      const before = await sheetState(p);
+      await dispatchSyntheticPointerSeq(p, [
+        { type: 'pointerdown', opts: { pointerId: 501, clientX: 100, clientY: 400 } },
+        { type: 'pointermove', opts: { pointerId: 501, clientX: 100, clientY: 250 } },
+        { type: 'pointercancel', opts: { pointerId: 501 } },
+      ]);
+      await settle();
+      const after = await sheetState(p);
+      ok('8.6 pointercancel restores the pre-gesture state', after.open === before.open, JSON.stringify({ before, after }));
+      ok('8.6 no leftover inline transform after cancel', after.inlineTransform === '', JSON.stringify(after));
+      ok('8.6 no page errors from a cancelled gesture', p._errs.length === 0, p._errs.join(' | '));
+      await p.close();
+    }
+
+    // 8.7 lost pointer capture leaves a stable state
+    {
+      const p = await newPage({ width: 420, height: 844 }, true);
+      await p.goto(URL, { waitUntil: 'networkidle0' });
+      const before = await sheetState(p);
+      await dispatchSyntheticPointerSeq(p, [
+        { type: 'pointerdown', opts: { pointerId: 502, clientX: 100, clientY: 400 } },
+        { type: 'pointermove', opts: { pointerId: 502, clientX: 100, clientY: 250 } },
+        { type: 'lostpointercapture', opts: { pointerId: 502 } },
+      ]);
+      await settle();
+      const after = await sheetState(p);
+      ok('8.7 lost pointer capture restores the pre-gesture state', after.open === before.open, JSON.stringify({ before, after }));
+      ok('8.7 no page errors from lost capture', p._errs.length === 0, p._errs.join(' | '));
+      await p.close();
+    }
+
+    // 8.8 additional pointers are ignored
+    {
+      const p = await newPage({ width: 420, height: 844 }, true);
+      await p.goto(URL, { waitUntil: 'networkidle0' });
+      const travel = await travelPx(p);
+      await dispatchSyntheticPointerSeq(p, [
+        { type: 'pointerdown', opts: { pointerId: 601, clientX: 100, clientY: 400 } },
+        { type: 'pointermove', opts: { pointerId: 601, clientX: 100, clientY: 250 } },
+        { type: 'pointerdown', opts: { pointerId: 602, clientX: 300, clientY: 400 } },
+        { type: 'pointermove', opts: { pointerId: 602, clientX: 300, clientY: 100 } },
+        { type: 'pointerup', opts: { pointerId: 602, clientX: 300, clientY: 100 } },
+        { type: 'pointermove', opts: { pointerId: 601, clientX: 100, clientY: 400 - Math.round(travel * 0.6) } },
+        { type: 'pointerup', opts: { pointerId: 601, clientX: 100, clientY: 400 - Math.round(travel * 0.6) } },
+      ]);
+      await settle();
+      const s = await sheetState(p);
+      ok('8.8 the tracked pointer completes the drag while an extra concurrent pointer is ignored',
+        s.open === '1', JSON.stringify(s));
+      ok('8.8 no page errors from the extra pointer', p._errs.length === 0, p._errs.join(' | '));
+      await p.close();
+    }
+
+    // 8.9 keyboard activation remains
+    {
+      const p = await newPage({ width: 420, height: 844 }, true);
+      await p.goto(URL, { waitUntil: 'networkidle0' });
+      await p.evaluate(() => document.getElementById('handle').focus());
+      await p.keyboard.press('Enter');
+      let s = await sheetState(p);
+      ok('8.9 Enter on the focused handle opens the sheet', s.open === '1', JSON.stringify(s));
+      await p.keyboard.press('Space');
+      s = await sheetState(p);
+      ok('8.9 Space on the focused handle closes the sheet', s.open === '0', JSON.stringify(s));
+      ok('8.9 no page errors from keyboard activation', p._errs.length === 0, p._errs.join(' | '));
+      await p.close();
+    }
+
+    // 8.10 sheet content remains scrollable; map controls still work
+    {
+      const p = await newPage({ width: 420, height: 844 }, true);
+      await p.goto(URL, { waitUntil: 'networkidle0' });
+      await p.evaluate(() => document.getElementById('handle').click());
+      await p.evaluate(() => { document.getElementById('sheetbody').scrollTop = 120; });
+      const scrolled = await p.evaluate(() => document.getElementById('sheetbody').scrollTop);
+      ok('8.10 sheet content remains vertically scrollable', scrolled > 0, String(scrolled));
+      // The map starts at its route-fitted view, so an unchanged centre after
+      // pressing Fit from there is a valid (and vacuous) outcome. Deliberately
+      // move to an unmistakably different, non-animated view first via the
+      // public RB.map Leaflet surface already exposed for tests.
+      const routeFit = await p.evaluate(() => { const c = window.RB.map.getCenter(); return [c.lat, c.lng, window.RB.map.getZoom()]; });
+      await p.evaluate(() => { window.RB.map.setView([0, 0], 13, { animate: false }); });
+      const displaced = await p.evaluate(() => { const c = window.RB.map.getCenter(); return [c.lat, c.lng, window.RB.map.getZoom()]; });
+      ok('8.10 pre-condition: the map view was actually displaced before testing Fit',
+        Math.abs(displaced[0] - routeFit[0]) > 1e-6 || Math.abs(displaced[1] - routeFit[1]) > 1e-6
+          || displaced[2] !== routeFit[2], JSON.stringify({ routeFit, displaced }));
+      await p.click('#t-fit');
+      await settle();
+      const centerAfter = await p.evaluate(() => { const c = window.RB.map.getCenter(); return [c.lat, c.lng]; });
+      ok('8.10 map tool controls remain usable (Fit changes the view from a deliberately displaced state)',
+        centerAfter[0] !== displaced[0] || centerAfter[1] !== displaced[1], JSON.stringify({ displaced, centerAfter }));
+      ok('8.10 no page errors', p._errs.length === 0, p._errs.join(' | '));
+      await p.close();
+    }
+
+    // 8.11 realistic landscape viewport (iPhone Air landscape CSS width, per app.css comment)
+    {
+      const p = await newPage({ width: 912, height: 420 }, true);
+      await p.goto(URL, { waitUntil: 'networkidle0' });
+      const travel = await travelPx(p);
+      const { x, y } = await handleRect(p);
+      await p.touchscreen.touchStart(x, y);
+      await p.touchscreen.touchMove(x, y - Math.round(travel * 0.6));
+      await p.touchscreen.touchEnd();
+      await settle();
+      const s = await sheetState(p);
+      ok('8.11 upward drag opens the sheet in a realistic landscape viewport', s.open === '1', JSON.stringify(s));
+      ok('8.11 no page errors in landscape', p._errs.length === 0, p._errs.join(' | '));
+      await p.close();
+    }
+
+    // 8.12 exact device viewport: 420x844 DPR3 portrait
+    {
+      const p = await browser.newPage();
+      await p.setViewport({ width: 420, height: 844, isMobile: true, hasTouch: true, deviceScaleFactor: 3 });
+      await p.setUserAgent('Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) '
+        + 'AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1');
+      const errs = [];
+      p.on('pageerror', (e) => errs.push('PAGEERROR ' + e.message.slice(0, 160)));
+      await p.setRequestInterception(true);
+      p.on('request', (r) => (/tile|arcgis|opentopomap|cyclosm/.test(r.url()) ? r.abort() : r.continue()));
+      await p.goto(URL, { waitUntil: 'networkidle0' });
+      const travel = await travelPx(p);
+      const { x, y } = await handleRect(p);
+      await p.touchscreen.touchStart(x, y);
+      await p.touchscreen.touchMove(x, y - Math.round(travel * 0.6));
+      await p.touchscreen.touchEnd();
+      await settle();
+      const s = await sheetState(p);
+      ok('8.12 drag-to-open works at the exact 420x844 DPR3 device viewport', s.open === '1', JSON.stringify(s));
+      ok('8.12 no page errors at DPR3', errs.length === 0, errs.join(' | '));
+      await p.close();
+    }
+
+    // 8.13 respects prefers-reduced-motion
+    {
+      const p = await newPage({ width: 420, height: 844 }, true);
+      await p.emulateMediaFeatures([{ name: 'prefers-reduced-motion', value: 'reduce' }]);
+      await p.goto(URL, { waitUntil: 'networkidle0' });
+      const dur = await p.evaluate(() => getComputedStyle(document.getElementById('sheet')).transitionDuration);
+      ok('8.13 reduced-motion disables the sheet CSS transition', dur === '0s', dur);
+      await p.evaluate(() => document.getElementById('handle').click());
+      const s = await sheetState(p);
+      ok('8.13 tap still opens the sheet correctly under reduced motion', s.open === '1', JSON.stringify(s));
+      ok('8.13 no page errors under reduced motion', p._errs.length === 0, p._errs.join(' | '));
+      await p.close();
+    }
+  }
+
+  /* ===================== 9. sheet drag refinements (CP4-v2) =====================
+     Real-browser coverage for the two issues found in review of CP4.patch:
+     (1) click-suppression must be bounded/expiring, never an indefinite
+     flag, and must never swallow keyboard activation; (2) drag coordinates
+     must track the sheet's ACTUAL computed transform (including the
+     resolved safe-area inset), not an approximation. */
+  {
+    async function handleRect(p) {
+      return p.evaluate(() => {
+        const r = document.getElementById('handle').getBoundingClientRect();
+        return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+      });
+    }
+    async function sheetState(p) {
+      return p.evaluate(() => ({
+        open: document.getElementById('sheet').dataset.open,
+        ariaExpanded: document.getElementById('handle').getAttribute('aria-expanded'),
+        inlineTransform: document.getElementById('sheet').style.transform,
+      }));
+    }
+    async function translateY(p) {
+      return p.evaluate(() => {
+        const t = getComputedStyle(document.getElementById('sheet')).transform;
+        if (!t || t === 'none') return 0;
+        const m = t.match(/matrix\(([^)]+)\)/);
+        if (!m) return 0;
+        const parts = m[1].split(',').map(Number);
+        return parts.length >= 6 ? parts[5] : 0;
+      });
+    }
+    async function dispatchSyntheticPointerSeq(p, seq) {
+      return p.evaluate((seq) => {
+        const el = document.getElementById('handle');
+        seq.forEach((s) => el.dispatchEvent(new PointerEvent(s.type, Object.assign(
+          { bubbles: true, cancelable: true, pointerType: 'touch', isPrimary: true }, s.opts))));
+      }, seq);
+    }
+    async function ariaChangeCount(p, action) {
+      await p.evaluate(() => {
+        window.__ariaChanges = 0;
+        window.__ariaObserver = new MutationObserver((records) => { window.__ariaChanges += records.length; });
+        window.__ariaObserver.observe(document.getElementById('handle'),
+          { attributes: true, attributeFilter: ['aria-expanded'] });
+      });
+      await action();
+      await new Promise((r) => setTimeout(r, 500));   // outlasts CLICK_SUPPRESS_MS with margin
+      return p.evaluate(() => { window.__ariaObserver.disconnect(); return window.__ariaChanges; });
+    }
+    const settle = () => new Promise((r) => setTimeout(r, 250));
+
+    // 9.1 a completed drag WITH a genuine compatibility click does not double-toggle,
+    //     proven non-vacuously by counting actual aria-expanded transitions (must be exactly 1).
+    {
+      const p = await newPage({ width: 420, height: 844 }, true);
+      await p.goto(URL, { waitUntil: 'networkidle0' });
+      const travel = await p.evaluate(() => {
+        const s = document.getElementById('sheet'), h = document.getElementById('handle');
+        return Math.max(1, s.offsetHeight - h.offsetHeight);
+      });
+      const { x, y } = await handleRect(p);
+      const changes = await ariaChangeCount(p, async () => {
+        await p.touchscreen.touchStart(x, y);
+        await p.touchscreen.touchMove(x, y - Math.round(travel * 0.6));
+        await p.touchscreen.touchEnd();   // Chrome's real touch stack fires a trailing compat click here
+      });
+      const s = await sheetState(p);
+      ok('9.1 completed real-touch drag opens the sheet exactly once (no double-toggle from the trailing click)',
+        changes === 1 && s.open === '1', 'changes=' + changes + ' ' + JSON.stringify(s));
+      ok('9.1 no page errors', p._errs.length === 0, p._errs.join(' | '));
+      await p.close();
+    }
+
+    // 9.2 if no compatibility click is ever delivered, suppression expires and the next
+    //     deliberate tap still works. Dispatching a fully synthetic pointer sequence (as
+    //     opposed to real touchscreen input) is the realistic way to produce exactly this
+    //     condition: Chrome does not auto-synthesize a click for JS-dispatched PointerEvents.
+    {
+      const p = await newPage({ width: 420, height: 844 }, true);
+      await p.goto(URL, { waitUntil: 'networkidle0' });
+      const travel = await p.evaluate(() => {
+        const s = document.getElementById('sheet'), h = document.getElementById('handle');
+        return Math.max(1, s.offsetHeight - h.offsetHeight);
+      });
+      await dispatchSyntheticPointerSeq(p, [
+        { type: 'pointerdown', opts: { pointerId: 701, clientX: 100, clientY: 400 } },
+        { type: 'pointermove', opts: { pointerId: 701, clientX: 100, clientY: 400 - Math.round(travel * 0.6) } },
+        { type: 'pointerup', opts: { pointerId: 701, clientX: 100, clientY: 400 - Math.round(travel * 0.6) } },
+        // deliberately no trailing 'click' dispatched
+      ]);
+      await settle();
+      let s = await sheetState(p);
+      ok('9.2 pre-condition: the drag itself opened the sheet (no click involved)', s.open === '1', JSON.stringify(s));
+      await new Promise((r) => setTimeout(r, 500));   // outlast CLICK_SUPPRESS_MS with no click ever arriving
+      await p.evaluate(() => document.getElementById('handle').click());   // the next deliberate tap
+      s = await sheetState(p);
+      ok('9.2 after suppression expires with no click delivered, the next deliberate tap still toggles',
+        s.open === '0', JSON.stringify(s));
+      ok('9.2 no page errors', p._errs.length === 0, p._errs.join(' | '));
+      await p.close();
+    }
+
+    // 9.3 an abandoned horizontal gesture suppresses only its compatibility
+    //     click; once consumed, the next deliberate tap works immediately.
+    {
+      const p = await newPage({ width: 420, height: 844 }, true);
+      await p.goto(URL, { waitUntil: 'networkidle0' });
+      await dispatchSyntheticPointerSeq(p, [
+        { type: 'pointerdown', opts: { pointerId: 702, clientX: 100, clientY: 400 } },
+        { type: 'pointermove', opts: { pointerId: 702, clientX: 260, clientY: 408 } },
+        { type: 'pointerup', opts: { pointerId: 702, clientX: 260, clientY: 408 } },
+      ]);
+      let s = await sheetState(p);
+      ok('9.3 pre-condition: the abandoned horizontal gesture changed nothing', s.open === '0', JSON.stringify(s));
+      await p.evaluate(() => document.getElementById('handle').click()); // stand-in for the omitted compat click
+      s = await sheetState(p);
+      ok('9.3 a compatibility click after the horizontal gesture is suppressed',
+        s.open === '0', JSON.stringify(s));
+      await p.evaluate(() => document.getElementById('handle').click()); // next deliberate tap
+      s = await sheetState(p);
+      ok('9.3 the next deliberate tap after an abandoned horizontal gesture still opens the sheet',
+        s.open === '1', JSON.stringify(s));
+      ok('9.3 no page errors', p._errs.length === 0, p._errs.join(' | '));
+      await p.close();
+    }
+
+    // 9.4 a held Space activation is never swallowed: keyup, not keydown, arms its click
+    //     while the drag's pointer-click suppression window is still active.
+    {
+      const p = await newPage({ width: 420, height: 844 }, true);
+      await p.goto(URL, { waitUntil: 'networkidle0' });
+      const travel = await p.evaluate(() => {
+        const s = document.getElementById('sheet'), h = document.getElementById('handle');
+        return Math.max(1, s.offsetHeight - h.offsetHeight);
+      });
+      await dispatchSyntheticPointerSeq(p, [
+        { type: 'pointerdown', opts: { pointerId: 703, clientX: 100, clientY: 400 } },
+        { type: 'pointermove', opts: { pointerId: 703, clientX: 100, clientY: 400 - Math.round(travel * 0.6) } },
+        { type: 'pointerup', opts: { pointerId: 703, clientX: 100, clientY: 400 - Math.round(travel * 0.6) } },
+      ]);
+      let s = await sheetState(p);
+      ok('9.4 pre-condition: the drag opened the sheet and suppression is now armed', s.open === '1', JSON.stringify(s));
+      await p.evaluate(() => document.getElementById('handle').focus());
+      await p.keyboard.press('Enter');
+      s = await sheetState(p);
+      ok('9.4 Enter immediately after a drag still toggles inside pointer suppression', s.open === '0', JSON.stringify(s));
+      await dispatchSyntheticPointerSeq(p, [
+        { type: 'pointerdown', opts: { pointerId: 704, clientX: 100, clientY: 400 } },
+        { type: 'pointermove', opts: { pointerId: 704, clientX: 100, clientY: 400 - Math.round(travel * 0.6) } },
+        { type: 'pointerup', opts: { pointerId: 704, clientX: 100, clientY: 400 - Math.round(travel * 0.6) } },
+      ]);
+      s = await sheetState(p);
+      ok('9.4 second drag re-arms suppression for the held-Space check', s.open === '1', JSON.stringify(s));
+      await p.evaluate(() => document.getElementById('handle').focus());
+      await p.keyboard.down('Space');
+      await new Promise((r) => setTimeout(r, 150));   // deliberately exceeds v3's defective 50ms keydown window
+      await p.keyboard.up('Space');
+      s = await sheetState(p);
+      ok('9.4 Space held beyond 50ms still toggles on keyup inside pointer suppression', s.open === '0', JSON.stringify(s));
+      ok('9.4 no page errors', p._errs.length === 0, p._errs.join(' | '));
+      await p.close();
+    }
+
+    // 9.5 instrumented build with a simulated 34px safe-area-inset-bottom: the first live
+    //     drag preview begins from the ACTUAL collapsed computed transform and moves by
+    //     the pointer delta 1:1, with no inset-sized jump.
+    {
+      const p = await newPage({ width: 420, height: 844 }, true);
+      await p.goto(INSTR_INSET_URL, { waitUntil: 'networkidle0' });
+      const closedYBefore = await translateY(p);   // the real, inset-inclusive collapsed position
+      const naiveTravel = await p.evaluate(() => {
+        const s = document.getElementById('sheet'), h = document.getElementById('handle');
+        return Math.max(1, s.offsetHeight - h.offsetHeight);   // the OLD, inset-ignorant approximation
+      });
+      // CSS: translateY(calc(100% - handle-height - safe-area-inset-bottom)). A POSITIVE
+      // inset therefore makes the real collapsed translateY SMALLER than the inset-ignorant
+      // approximation (naiveTravel), by approximately the simulated inset itself.
+      const insetDiff = naiveTravel - closedYBefore;
+      ok('9.5 pre-condition: the simulated inset shifts the real collapsed position below the '
+        + 'inset-ignorant approximation, by approximately the simulated inset',
+        closedYBefore < naiveTravel && Math.abs(insetDiff - 34) <= 2,
+        'closedY=' + closedYBefore + ' naiveTravel=' + naiveTravel + ' diff=' + insetDiff);
+      const { x, y } = await handleRect(p);
+      const dyStep = -30;
+      await p.touchscreen.touchStart(x, y);
+      await p.touchscreen.touchMove(x, y + dyStep);   // one small step past MOVE_THRESHOLD
+      const mid = await sheetState(p);
+      const midY = await translateY(p);
+      ok('9.5 the live preview is active after the first real move', /translateY/.test(mid.inlineTransform), mid.inlineTransform);
+      // one-to-one tracking from the ACTUAL start: midY should equal closedYBefore + dyStep,
+      // not the old approximation's naiveTravel + dyStep (which would be off by ~34px here).
+      ok('9.5 the first live preview begins from the actual collapsed transform and moves by '
+        + 'the pointer delta with no inset-sized jump',
+        Math.abs(midY - (closedYBefore + dyStep)) <= 1,
+        'midY=' + midY + ' expected=' + (closedYBefore + dyStep) + ' (naive-formula expectation would be '
+          + (naiveTravel + dyStep) + ')');
+      await p.touchscreen.touchEnd();
+      await settle();
+      ok('9.5 no page errors', p._errs.length === 0, p._errs.join(' | '));
+      await p.close();
+    }
+
+    // 9.6 the safe-area-aware drag still settles to the existing authoritative open/closed
+    //     CSS positions -- i.e. openSheet()/closeSheet() remain the only settled-state writers,
+    //     and the final resting transform matches what a plain tap (no drag at all) would produce.
+    {
+      const p = await newPage({ width: 420, height: 844 }, true);
+      await p.goto(INSTR_INSET_URL, { waitUntil: 'networkidle0' });
+      const tapOpenY = await (async () => {
+        await p.evaluate(() => document.getElementById('handle').click());
+        await settle();
+        const val = await translateY(p);
+        await p.evaluate(() => document.getElementById('handle').click());   // back to closed
+        await settle();
+        return val;
+      })();
+      const travel = await p.evaluate(() => {
+        const s = document.getElementById('sheet'), h = document.getElementById('handle');
+        return Math.max(1, s.offsetHeight - h.offsetHeight);
+      });
+      const { x, y } = await handleRect(p);
+      await p.touchscreen.touchStart(x, y);
+      await p.touchscreen.touchMove(x, y - Math.round(travel * 1.2));   // well past commit, inset build
+      await p.touchscreen.touchEnd();
+      await settle();
+      const s = await sheetState(p);
+      const dragOpenY = await translateY(p);
+      ok('9.6 a safe-area-aware drag opens the sheet', s.open === '1', JSON.stringify(s));
+      ok('9.6 the drag-settled position matches the plain-tap-settled position exactly '
+        + '(openSheet()/closeSheet() remain the only authoritative writers)',
+        Math.abs(dragOpenY - tapOpenY) <= 1, 'dragOpenY=' + dragOpenY + ' tapOpenY=' + tapOpenY);
+      ok('9.6 no leftover inline transform after settling', s.inlineTransform === '', JSON.stringify(s));
+      ok('9.6 no page errors', p._errs.length === 0, p._errs.join(' | '));
+      await p.close();
+    }
+
+    // 9.7 normal pointer release/capture cleanup (a real, uneventful drag) does not cause
+    //     a second cancellation-path settlement -- pointerup implicitly releases capture
+    //     and fires 'lostpointercapture', whose listener must be a no-op once pointerup has
+    //     relinquished ownership. Proven non-vacuously via the aria-expanded change count.
+    {
+      const p = await newPage({ width: 420, height: 844 }, true);
+      await p.goto(URL, { waitUntil: 'networkidle0' });
+      const travel = await p.evaluate(() => {
+        const s = document.getElementById('sheet'), h = document.getElementById('handle');
+        return Math.max(1, s.offsetHeight - h.offsetHeight);
+      });
+      const { x, y } = await handleRect(p);
+      const changes = await ariaChangeCount(p, async () => {
+        await p.touchscreen.touchStart(x, y);
+        await p.touchscreen.touchMove(x, y - Math.round(travel * 0.6));
+        await p.touchscreen.touchEnd();   // normal release -> implicit lostpointercapture
+      });                                  // -> must be a no-op after pointerup cleared ownership
+      const s = await sheetState(p);
+      ok('9.7 a normal drag release settles exactly once, even though releasing capture '
+        + 'also fires lostpointercapture', changes === 1 && s.open === '1', 'changes=' + changes + ' ' + JSON.stringify(s));
+      ok('9.7 no page errors', p._errs.length === 0, p._errs.join(' | '));
+      await p.close();
+    }
+  }
+
   await browser.close();
   await stopServer(server);
   await stopServer(instrServer);
+  await stopServer(instrInsetServer);
 
   // ---- final proof of zero side effects ----------------------------------
   // Re-hash the COMMITTED production output and compare against the snapshot

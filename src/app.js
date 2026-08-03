@@ -1754,8 +1754,177 @@
     if (!isSheet()) { sheet.dataset.open = "1"; handle.setAttribute("aria-expanded", "true"); }
     drawProfile();
   }
-  handle.addEventListener("click", () =>
-    (sheet.dataset.open === "1" ? closeSheet() : openSheet()));
+
+  /* ---- handle-only pointer drag ------------------------------------
+     Dragging never assigns sheet.dataset.open directly -- openSheet()/
+     closeSheet() above remain the ONLY place that happens, so the settled
+     state can never drift between the tap path and the drag path. Listeners
+     are attached to #handle only, never #sheet or #sheetbody, so map
+     interaction and content scrolling are untouched. */
+  const SHEET_DRAG = {
+    MOVE_THRESHOLD: 10,      // px of movement before a press becomes a drag at all
+    TOGGLE_FRACTION: 0.35,   // fraction of the open<->closed travel that commits a flip
+    // How long a completed/abandoned gesture suppresses the ONE compatibility
+    // click that may follow it. Bounded, not indefinite: a browser is not
+    // guaranteed to fire that click at all, so a flag that only clears ON a
+    // click can swallow every tap forever if one never arrives. This is a
+    // deadline, re-checked (never re-armed) against Date.now() at click time
+    // -- once it passes, suppression lapses on its own with no timer needed.
+    CLICK_SUPPRESS_MS: 400,
+    // Enter activates on keydown, while Space activates on keyup and may be
+    // held indefinitely. Arm at the event that immediately precedes each
+    // native click, then use a bounded deadline as a stale-state fallback.
+    // This never relies on click.detail/sourceCapabilities, and the marker
+    // is normally consumed synchronously by the resulting native click.
+    // 250ms is measured from Enter-down or Space-up -- never Space-down.
+    KEYBOARD_CLICK_MS: 250
+  };
+  let sheetDrag = null;                // null when idle; see onHandlePointerDown for shape
+  let sheetSuppressClickUntil = 0;     // 0 or an expired timestamp = no suppression pending
+  let sheetKeyboardClickUntil = 0;     // 0 or an expired timestamp = no keyboard click pending
+
+  // Read the sheet's ACTUAL resolved translateY, in px, straight from the
+  // computed style -- this is exactly what app.css's calc() produced
+  // (including env(safe-area-inset-bottom)), so the drag code never
+  // duplicates that formula and can never drift from it.
+  function sheetTranslateY() {
+    const t = getComputedStyle(sheet).transform;
+    if (!t || t === "none") return 0;
+    const m = t.match(/matrix\(([^)]+)\)/);
+    if (!m) return 0;
+    const parts = m[1].split(",").map(Number);
+    return parts.length >= 6 ? parts[5] : 0;
+  }
+  // Measure BOTH the open and closed resolved positions fresh, every time a
+  // gesture starts (never cached across gestures, so an orientation change
+  // or safe-area change between drags can never leave a stale endpoint).
+  // transition is forced off for the instant of measurement, and the
+  // open/closed flip needed to read the *other* state is synchronous and
+  // reverted before the next paint, so it produces no visible animation and
+  // no visible frame -- the same technique sheetPreview()/sheetSettle()
+  // already use to suppress the CSS transition during a live drag.
+  function sheetEndpoints() {
+    const prevTransition = sheet.style.transition;
+    sheet.style.transition = "none";
+    const original = sheet.dataset.open;
+    sheet.dataset.open = "1"; const openY = sheetTranslateY();
+    sheet.dataset.open = "0"; const closedY = sheetTranslateY();
+    sheet.dataset.open = original;
+    sheet.style.transition = prevTransition;
+    return { openY, closedY };
+  }
+  function sheetPreview(px) {
+    sheet.style.transition = "none";
+    sheet.style.transform = "translateY(" + px + "px)";
+  }
+  // Flip the authoritative state, then hand control back to the CSS
+  // transition one frame later so it animates from wherever the live
+  // preview left off to the exact CSS-computed open/closed position --
+  // avoids both a mid-gesture jump and a second, un-transitioned snap.
+  function sheetSettle(openNow) {
+    (openNow ? openSheet : closeSheet)();
+    requestAnimationFrame(() => { sheet.style.transition = ""; sheet.style.transform = ""; });
+  }
+  function onHandlePointerDown(e) {
+    if (!isSheet()) return;                                  // desktop sidebar: no drag
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    if (sheetDrag) return;                                    // an additional pointer: ignore it
+    const { openY, closedY } = sheetEndpoints();
+    const startOpen = sheet.dataset.open === "1";
+    sheetDrag = {
+      id: e.pointerId, startX: e.clientX, startY: e.clientY,
+      lastX: e.clientX, lastY: e.clientY,
+      startOpen, dragging: false, openY, closedY,
+      // The drag follows the pointer one-to-one from wherever the sheet
+      // ACTUALLY is right now, not from an assumed "0" -- so a gesture that
+      // starts mid-transition or on an unusual layout still tracks exactly.
+      startTranslateY: startOpen ? openY : closedY
+    };
+    // Capture immediately, while pointerdown still owns an active pointer.
+    // Waiting until the first move is too late on some touch stacks: by then
+    // the finger has left the handle and pointerup may never reach it.
+    try { handle.setPointerCapture(e.pointerId); } catch (err) {
+      /* Synthetic PointerEvents are not active platform pointers and cannot
+         be captured. Their tests dispatch the complete sequence to #handle. */
+    }
+  }
+  function onHandlePointerMove(e) {
+    if (!sheetDrag || e.pointerId !== sheetDrag.id || sheetDrag.abandoned) return;
+    const dx = e.clientX - sheetDrag.startX, dy = e.clientY - sheetDrag.startY;
+    sheetDrag.lastX = e.clientX; sheetDrag.lastY = e.clientY;
+    if (!sheetDrag.dragging) {
+      if (Math.abs(dx) < SHEET_DRAG.MOVE_THRESHOLD && Math.abs(dy) < SHEET_DRAG.MOVE_THRESHOLD) return;
+      if (Math.abs(dx) >= Math.abs(dy)) { sheetDrag.abandoned = true; return; }  // predominantly horizontal: not a sheet swipe
+      sheetDrag.dragging = true;
+    }
+    e.preventDefault();
+    const lo = Math.min(sheetDrag.openY, sheetDrag.closedY), hi = Math.max(sheetDrag.openY, sheetDrag.closedY);
+    sheetPreview(Math.min(hi, Math.max(lo, sheetDrag.startTranslateY + dy)));
+  }
+  function onHandlePointerUp(e) {
+    if (!sheetDrag || e.pointerId !== sheetDrag.id) return;
+    const drag = sheetDrag;
+    sheetDrag = null;  // relinquish ownership before implicit lostpointercapture
+    const dy = drag.lastY - drag.startY;
+    if (drag.dragging) {
+      sheetSuppressClickUntil = Date.now() + SHEET_DRAG.CLICK_SUPPRESS_MS;
+      const travel = Math.max(1, Math.abs(drag.closedY - drag.openY));
+      const committed = Math.abs(dy) >= travel * SHEET_DRAG.TOGGLE_FRACTION;
+      const openNow = drag.startOpen ? !(committed && dy > 0) : (committed && dy < 0);
+      sheetSettle(openNow);
+    } else if (drag.abandoned) {
+      sheetSuppressClickUntil = Date.now() + SHEET_DRAG.CLICK_SUPPRESS_MS;  // a deliberate horizontal gesture is not a tap either
+    } else if (e.pointerType === "touch" || e.pointerType === "pen") {
+      // A small finger/stylus jitter is still a tap. Do not depend on the UA
+      // synthesising a click after movement: Chrome's touchscreen path may
+      // omit it, and Safari's compatibility-click rules also vary. Settle
+      // here, then consume the optional compatibility click if one follows.
+      sheetSuppressClickUntil = Date.now() + SHEET_DRAG.CLICK_SUPPRESS_MS;
+      sheetSettle(!drag.startOpen);
+    }
+  }
+  function onHandlePointerCancel(e) {
+    if (!sheetDrag || e.pointerId !== sheetDrag.id) return;
+    const drag = sheetDrag;
+    sheetDrag = null;
+    if (drag.dragging) sheetSettle(drag.startOpen);   // restore exactly where the gesture began
+  }
+  handle.addEventListener("pointerdown", onHandlePointerDown);
+  handle.addEventListener("pointermove", onHandlePointerMove);
+  handle.addEventListener("pointerup", onHandlePointerUp);
+  handle.addEventListener("pointercancel", onHandlePointerCancel);
+  // Losing capture mid-drag (e.g. an OS gesture stealing the pointer) is
+  // handled the same way as an explicit cancel: settle back to start. Normal
+  // pointerup clears sheetDrag before the browser implicitly releases capture,
+  // so its resulting event is a no-op -- one settlement per gesture.
+  handle.addEventListener("lostpointercapture", () => {
+    const drag = sheetDrag;
+    sheetDrag = null;
+    if (drag && drag.dragging) sheetSettle(drag.startOpen);
+  });
+  function isSheetSpaceKey(e) { return e.key === " " || e.key === "Spacebar" || e.code === "Space"; }
+  // Native button semantics differ: Enter clicks from keydown, Space from keyup.
+  handle.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      sheetKeyboardClickUntil = Date.now() + SHEET_DRAG.KEYBOARD_CLICK_MS;
+    } else if (isSheetSpaceKey(e)) {
+      sheetKeyboardClickUntil = -1;   // held Space: wait for its activating keyup, however long that takes
+    }
+  });
+  handle.addEventListener("keyup", (e) => {
+    if (isSheetSpaceKey(e) && sheetKeyboardClickUntil === -1) {
+      sheetKeyboardClickUntil = Date.now() + SHEET_DRAG.KEYBOARD_CLICK_MS;
+    }
+  });
+  handle.addEventListener("blur", () => { if (sheetKeyboardClickUntil === -1) sheetKeyboardClickUntil = 0; });
+  handle.addEventListener("click", () => {
+    const isKeyboard = sheetKeyboardClickUntil > 0 && Date.now() < sheetKeyboardClickUntil;
+    sheetKeyboardClickUntil = 0;   // consume the one keyboard marker, or clear an expired/stale one
+    if (!isKeyboard && Date.now() < sheetSuppressClickUntil) {
+      sheetSuppressClickUntil = 0; return;   // one completed gesture, one suppressed compatibility click
+    }
+    sheet.dataset.open === "1" ? closeSheet() : openSheet();
+  });
   window.addEventListener("orientationchange", () =>
     setTimeout(() => { map.invalidateSize(); syncSheet(); }, 350));
 
