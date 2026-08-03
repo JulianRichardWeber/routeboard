@@ -174,10 +174,111 @@
   /* ---------------- state ---------------- */
   let D = null, RI = null, ELE = null, ELES = null, SMOOTH_WIN = 150;
   let map, routeLayers = {}, poiLayer, meMarker, meCircle, pinMarker, profMarker;
-  let me = null, meAcc = null, meSource = null, watchId = null;
+  let me = null, meAcc = null, watchId = null;
+  // Sticky diagnostic history for GPS fix quality. Never cleared by a state
+  // transition -- only overwritten by a NEW valid fix -- so it answers "how
+  // good was the last real GPS reading we ever got this session", independent
+  // of the current position source. currentGeoError/lastGeoError live with
+  // the rest of the structured position state, below (posSource block).
+  let lastGpsFixAccuracy = null;   // metres, from the most recent valid GPS fix
+  let lastGpsFixTime = null;       // ISO string, from the most recent valid GPS fix
   let profPin = null, activeTab = "ahead";
-  const enabled = new Set(["camping", "water", "food", "bike"]);
+  // Populated in boot(), once D (and therefore valid category ids) exists --
+  // see loadCategoryPrefs(). Starts empty so nothing here silently guesses.
+  const enabled = new Set();
   let maxOff = 3000;
+
+  /* ---------------- category preferences: storage + fallback ----------
+     One namespaced, versioned localStorage object holds the user's category
+     selection. Every failure mode (missing key, malformed JSON, unsupported
+     schema version, wrong value types, unknown-only identifiers, a read or
+     write exception) must degrade to a safe default rather than block
+     startup -- see loadCategoryPrefs() below, which is the only place this
+     logic lives. */
+  const CAT_PREFS_KEY = "routeboard:categoryPrefs";
+  const CAT_PREFS_VERSION = 1;
+  const DEFAULT_CATEGORIES = ["camping", "water"];
+
+  // Diagnostics-only state, never used to drive behaviour.
+  let catPrefsSource = "default";       // "default" | "saved" | "fallback"
+  let catPrefsStorageError = null;      // null | "unavailable" | "read" | "write"
+  // Once a storage access throws we stop touching it for the rest of the
+  // session -- a broken localStorage (private mode quota, disabled API) is
+  // broken for every subsequent call too, so retrying just repeats the cost
+  // and the failure for no benefit.
+  let catPrefsStorageBroken = false;
+
+  function safeStorageGet(key) {
+    if (catPrefsStorageBroken) return undefined;
+    try {
+      if (typeof window.localStorage === "undefined" || window.localStorage === null) {
+        catPrefsStorageBroken = true;
+        catPrefsStorageError = "unavailable";
+        return undefined;
+      }
+      return window.localStorage.getItem(key);
+    } catch (e) {
+      catPrefsStorageBroken = true;
+      catPrefsStorageError = "read";
+      return undefined;
+    }
+  }
+  function safeStorageSet(key, value) {
+    if (catPrefsStorageBroken) return false;
+    try {
+      window.localStorage.setItem(key, value);
+      return true;
+    } catch (e) {
+      catPrefsStorageBroken = true;
+      catPrefsStorageError = "write";
+      return false;
+    }
+  }
+  // Valid category identifiers are derived from the loaded data, never
+  // hardcoded, so a data update can never leave a stale id silently valid.
+  function validCategoryIds() {
+    return Object.keys((D && D.classes && D.classes.category) || {});
+  }
+  function defaultCategorySet(validIds) {
+    return new Set(DEFAULT_CATEGORIES.filter((c) => validIds.indexOf(c) >= 0));
+  }
+  function loadCategoryPrefs() {
+    const validIds = validCategoryIds();
+    const raw = safeStorageGet(CAT_PREFS_KEY);
+    if (raw === undefined) {
+      // Either storage is unavailable/threw (catPrefsStorageError already
+      // set), or -- impossible here since safeStorageGet only returns
+      // undefined on those paths, not on a normal missing key (that's null).
+      catPrefsSource = "fallback";
+      return defaultCategorySet(validIds);
+    }
+    if (raw === null) {
+      catPrefsSource = "default";           // genuine first use: nothing saved yet
+      return defaultCategorySet(validIds);
+    }
+    let parsed;
+    try { parsed = JSON.parse(raw); }
+    catch (e) { catPrefsSource = "fallback"; return defaultCategorySet(validIds); }
+
+    const categoriesOk = parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      && parsed.v === CAT_PREFS_VERSION && Array.isArray(parsed.categories)
+      && parsed.categories.every((x) => typeof x === "string");
+    if (!categoriesOk) { catPrefsSource = "fallback"; return defaultCategorySet(validIds); }
+
+    const known = parsed.categories.filter((c) => validIds.indexOf(c) >= 0);
+    if (parsed.categories.length > 0 && known.length === 0) {
+      // unknown-only, non-empty: fall back rather than trust nothing we recognise
+      catPrefsSource = "fallback";
+      return defaultCategorySet(validIds);
+    }
+    catPrefsSource = "saved";               // includes the intentionally-empty case
+    return new Set(known);
+  }
+  function saveCategoryPrefs(set) {
+    const ids = CATORDER.filter((c) => set.has(c));   // deterministic order
+    const ok = safeStorageSet(CAT_PREFS_KEY, JSON.stringify({ v: CAT_PREFS_VERSION, categories: ids }));
+    if (ok) catPrefsSource = "saved";
+  }
 
   const CATCOLOR = {
     camping: "#2A7148", shelter: "#5C8F72", water: "#1462A8", food: "#B0851A",
@@ -331,6 +432,7 @@
   /* ---------------- boot ---------------- */
   function boot(data) {
     D = data;
+    loadCategoryPrefs().forEach((c) => enabled.add(c));
     const pts = decodePoly(D.route.poly, 5);
     ELE = decodeInts(D.route.ele);
     RI = new RouteIndex(pts, D.route.cum ? decodeInts(D.route.cum) : null);
@@ -357,10 +459,23 @@
       map: map, index: RI, data: D, diag: diag,
       poiLayer: function () { return poiLayer; },
       popupHtml: popup,
-      setPosition: function (lat, lon, acc, src) { meSource = src || "manual"; setMe(lat, lon, acc); },
+      // setPosition is DELIBERATELY NOT exposed here. It directly overwrites
+      // the rider's live position, bypassing every invalidation/staleness
+      // guard this checkpoint built -- the same reasoning that already kept
+      // banner() out of production (see bannerState() below). It is injected
+      // into the throwaway INSTRUMENTED test build only, as RB.__setPosition,
+      // by test.mjs -- never into what actually ships.
       projectAt: function (lat, lon, hintKm, slack) { return RI.project(lat, lon, hintKm, slack); },
       forceInsecure: function (v) { FORCE_INSECURE = !!v; },
-      locState: function () { return locState; },
+      locState: function () { return derivedPositionState(); },
+      // Read-only. Mirror the diagnostic object's position fields directly,
+      // so a test does not need to parse RB.report()'s JSON just to check one
+      // value. None of these can mutate state -- see buildDiag() for the
+      // single place these are assembled for the human-readable report.
+      posSource: function () { return posSource; },
+      gpsLifecycle: function () { return gpsLifecycle; },
+      currentGeoError: function () { return currentGeoError; },
+      lastGeoError: function () { return lastGeoError; },
       // READ-ONLY. banner() itself is deliberately NOT exposed: a publicly
       // callable UI-mutation hook has no diagnostic value and would let any
       // script overwrite a live update prompt. Tests drive notifications
@@ -694,6 +809,7 @@
         + '<span class="c num">' + counts[c] + "</span>";
       row.querySelector("input").addEventListener("change", (e) => {
         if (e.target.checked) enabled.add(c); else enabled.delete(c);
+        saveCategoryPrefs(enabled);
         drawPois();
       });
       wrap.appendChild(row);
@@ -822,26 +938,106 @@
     $("#t-loc").addEventListener("click", onLocButton);
     $("#pos-stop").addEventListener("click", stopGps);
     $("#t-pin").addEventListener("click", () => setManual(map.getCenter()));
-    setLocState("idle");
+    posSource = "unset";
+    gpsLifecycle = "idle";
+    renderPositionUI();
   }
 
   /* Single source of truth for what the location button says and looks like.
      Keeping this in one function is what stops the four call sites (start,
      first fix, error, stop) from drifting into contradictory labels. */
-  // These labels are the SINGLE source of truth for the button's accessible
-  // name AND its visible tooltip: app.css renders the tooltip with
-  // content: attr(aria-label), so the two cannot drift apart.
+  // ---- unified position state -------------------------------------------
+  // ONE variable drives the button's visuals, the diagnostics object and the
+  // internal control flow. Checkpoint 2 found that the previous code kept two
+  // separate variables (a UI `locState` and a provenance `meSource`) that
+  // could disagree -- e.g. tapping the manual-position button never touched
+  // `locState`, so the button could still say "tracking" while the position
+  // was actually manual. Collapsing to one variable makes that class of bug
+  // structurally impossible rather than something to keep in sync by hand.
+  //
+  // Canonical values (exactly the six the spec requires):
+  //   unset      no usable position, nothing running
+  //   acquiring  a GPS watch has started but has not produced a valid fix
+  //   gps        actively tracking; the active position IS the live GPS fix
+  //   held       GPS stopped; the last valid GPS position is retained
+  //   manual     the active position was deliberately set from the map centre
+  //   error      acquisition failed and no usable position exists
+  //
+  // The visible tooltip text IS the button's aria-label (app.css renders it
+  // with content: attr(aria-label)), so the label and the accessible name
+  // cannot drift apart either.
   const LOC_STATES = {
-    idle:      { pressed: "false", busy: "false", label: "Find my location", glyph: "◎" },
+    unset:     { pressed: "false", busy: "false", label: "Find my location", glyph: "◎" },
     acquiring: { pressed: "true",  busy: "true",  label: "Acquiring location… — tap to use last known position", glyph: "◍" },
-    tracking:  { pressed: "true",  busy: "false", label: "Recentre on my location", glyph: "◉" },
-    error:     { pressed: "false", busy: "false", label: "Location unavailable — try again", glyph: "◎" },
-    held:      { pressed: "false", busy: "false", label: "Tracking stopped — start again", glyph: "◎" }
+    gps:       { pressed: "true",  busy: "false", label: "Recentre on my location", glyph: "◉" },
+    held:      { pressed: "false", busy: "false", label: "Tracking stopped — start again", glyph: "◎" },
+    manual:    { pressed: "false", busy: "false", label: "Manual position set — tap ◎ to use GPS instead", glyph: "◎" },
+    error:     { pressed: "false", busy: "false", label: "Location unavailable — try again", glyph: "◎" }
   };
-  let locState = "idle";
-  function setLocState(name) {
-    const s = LOC_STATES[name] || LOC_STATES.idle;
-    locState = name;
+
+  // ---- structured position state: the ONLY place position truth lives ----
+  //
+  // A single scalar cannot represent "a manual/held position is active WHILE
+  // GPS is separately acquiring, or just failed" without losing one of those
+  // two facts -- confirmed against this exact codebase: onGeoErr() used to
+  // set the combined state straight to "error" unconditionally, which would
+  // have told the button and the diagnostics "no usable position" even while
+  // `me` still held a perfectly good manual or held fix. The two axes below
+  // are orthogonal and are updated independently, by construction:
+  //
+  //   posSource    what the CURRENT authoritative position represents
+  //                unset | manual | gps | held
+  //   gpsLifecycle what the GPS watch is doing, independent of source
+  //                idle | acquiring | tracking | error
+  //
+  // Reachable combinations only (enforced by the transition functions below,
+  // never by post-hoc validation):
+  //   unset  + idle | acquiring | error
+  //   manual + idle | acquiring
+  //   held   + idle | acquiring
+  //   gps    + tracking                    (the only lifecycle "gps" can pair with)
+  //
+  // Note: a GPS failure while manual/held is active does NOT reach "error" --
+  // it reverts gpsLifecycle to "idle" (see below) and is instead surfaced via
+  // currentGeoError, so manual/held never pairs with "error" here.
+  //
+  // gpsLifecycle becomes "error" ONLY when posSource is (or becomes) "unset" --
+  // a failure while a manual/held position exists reverts lifecycle to "idle"
+  // instead, because a usable position still exists, it just isn't live GPS.
+  // See failAcquisition() for where this rule is enforced, once, for every
+  // failure path (two startGps() preflight checks and onGeoErr() all share it,
+  // so there is exactly one place this logic can drift, not three).
+  let posSource = "unset";
+  let gpsLifecycle = "idle";
+  let currentGeoError = null;   // null, or {code,name,message}. Cleared by any
+                                 // success or manual override -- "operationally
+                                 // relevant right now", not history.
+  let lastGeoError = null;      // null, or {code,name,message,at}. STICKY: only
+                                 // ever overwritten by a NEW failure. This is
+                                 // the historical field; it does not clear when
+                                 // currentGeoError does (a successful fix, or
+                                 // the user taking explicit manual control).
+
+  // Backward-compatible combined value -- exactly the six-value vocabulary
+  // introduced earlier in Checkpoint 2 (unset/acquiring/gps/held/manual/error),
+  // which the button visuals, the CSS and the existing test suite all key off.
+  // DERIVED fresh every time from the two real fields above; nothing ever
+  // assigns it directly, so it cannot drift the way the old single scalar did.
+  function derivedPositionState() {
+    if (gpsLifecycle === "acquiring") return "acquiring";
+    if (gpsLifecycle === "tracking") return "gps";
+    if (gpsLifecycle === "error") return "error";
+    return posSource;   // idle: "unset" | "manual" | "held"
+  }
+
+  // The ONLY function that touches the button's DOM. Always recomputes the
+  // derived name from current state rather than being told a name -- so a
+  // transition that updates posSource/gpsLifecycle but forgets to call this
+  // cannot leave a stale button showing the wrong thing; there is no second,
+  // independently-suppliable value that could disagree with reality.
+  function renderPositionUI() {
+    const name = derivedPositionState();
+    const s = LOC_STATES[name] || LOC_STATES.unset;
     const b = $("#t-loc");
     b.setAttribute("aria-pressed", s.pressed);
     b.setAttribute("aria-busy", s.busy);
@@ -849,7 +1045,39 @@
     b.dataset.state = name;
     const g = b.querySelector("span");
     if (g) g.textContent = s.glyph;
-    diag.locState = name;
+  }
+
+  // A message suffix that honestly names whatever position survives a
+  // failure, directly satisfying "do not enter a no-position error state" at
+  // the wording level, not just the state-machine level.
+  function retainedPositionSuffix() {
+    if (posSource === "manual") return " Your manual position is still active.";
+    if (posSource === "held") return " Your last known GPS position is still available.";
+    return "";
+  }
+
+  // Shared by every "a GPS attempt just failed" path: startGps()'s two
+  // preflight checks (no API, insecure context) and onGeoErr() (a real
+  // GeolocationPositionError). Implements the required fallback behaviour in
+  // exactly one place:
+  //   - a LIVE fix (posSource==="gps") is demoted to "held" -- the position
+  //     survives, marked not-live, never erased;
+  //   - "manual" or "held" is left exactly as it was -- there was nothing to
+  //     demote, it was already non-live;
+  //   - only when posSource is (or becomes) "unset" does gpsLifecycle become
+  //     "error" -- the one true no-usable-position case.
+  function failAcquisition(errInfo) {
+    invalidateGps();
+    currentGeoError = errInfo;
+    lastGeoError = Object.assign({}, errInfo, { at: new Date().toISOString() });
+    if (posSource === "gps") posSource = "held";
+    gpsLifecycle = (posSource === "unset") ? "error" : "idle";
+    renderPositionUI();
+    // The label's "not live" / "refreshing..." suffix depends on posSource
+    // AND gpsLifecycle, both of which just changed here without a new
+    // setMe() call -- renderPosition() must be re-run explicitly or the
+    // label stays stuck showing whatever it said before the failure.
+    if (me) renderPosition();
   }
 
   function onLocButton() {
@@ -859,7 +1087,7 @@
     if (watchId != null) {
       if (me) {
         frameOnPosition("recentre");
-        posMsg(meSource === "gps" && locState === "acquiring"
+        posMsg(gpsLifecycle === "acquiring"
           ? "Showing last known position while a new fix is acquired."
           : "", true);
       } else {
@@ -882,22 +1110,83 @@
 
   let gpsToken = 0;   // ignore callbacks from a watch that has since been superseded
 
+  // Structured, human-readable error info. Replaces the previous
+  // `err.code + ":" + err.message`, which produced the literal string "2:"
+  // whenever a browser returned POSITION_UNAVAILABLE with an empty message
+  // (a real, observed case, not a hypothetical one). Known GeolocationPosition
+  // Error codes (1/2/3) always resolve to a specific, actionable message;
+  // codes -1/-2 are this app's own preflight failures (insecure context, no
+  // API), included so currentGeoError/lastGeoError are always meaningful
+  // whenever a GPS attempt fails -- never just a bare, unexplained code.
+  const GEO_ERROR_INFO = {
+    "-2": { name: "API_UNAVAILABLE",   message: "This browser exposes no geolocation API." },
+    "-1": { name: "INSECURE_CONTEXT",  message: "Location needs a secure context (https)." },
+    "1":  { name: "PERMISSION_DENIED", message: "Location permission denied. On iOS: Settings → "
+              + "Privacy & Security → Location Services → Safari Websites, and allow it for this "
+              + "site. Then tap ◎ again." },
+    "2":  { name: "POSITION_UNAVAILABLE", message: "Couldn't get a new GPS fix — no signal yet. "
+              + "Try again outdoors." },
+    "3":  { name: "TIMEOUT", message: "Timed out waiting for a fix." }
+  };
+  function describeGeoError(err) {
+    const code = (err && typeof err.code === "number") ? err.code : -3;
+    const info = GEO_ERROR_INFO[String(code)];
+    const rawMsg = (err && err.message) ? String(err.message).trim() : "";
+    return {
+      code: code,
+      name: info ? info.name : "UNKNOWN",
+      // Known code -> its rich message. Unknown code -> the browser's own
+      // message if it gave one. Neither -> a generic string that still names
+      // the code, so nothing ever renders as an empty or ambiguous value.
+      message: (info && info.message) || rawMsg || ("Location error (code " + code + ").")
+    };
+  }
+
+  // Stop and invalidate any GPS attempt in flight. Shared by stopGps() (the
+  // explicit Stop control) and setManual() (tapping ⊕ must stop GPS first,
+  // per the required behaviour table) so there is exactly one mechanism for
+  // "kill whatever GPS is doing right now", not two that could diverge.
+  // Bumping gpsToken BEFORE clearWatch matters: it is what makes a callback
+  // already queued by the platform -- which clearWatch() cannot recall --
+  // into a no-op when it eventually fires. Idempotent: safe to call when no
+  // watch is running.
+  function invalidateGps() {
+    gpsToken++;
+    if (watchId != null) navigator.geolocation.clearWatch(watchId);
+    watchId = null;
+    firstFixDone = false;
+    $("#pos-stop").hidden = true;
+  }
+
   function startGps() {
     if (watchId != null) return;
     if (!("geolocation" in navigator)) {
-      setLocState("error");
-      posMsg("This browser exposes no geolocation API. Use ⊕ to set a position by hand.");
+      failAcquisition(describeGeoError({ code: -2 }));
+      posMsg("This browser exposes no geolocation API. Use ⊕ to set a position by hand."
+        + retainedPositionSuffix());
       return;
     }
     if (!window.isSecureContext || FORCE_INSECURE) {
-      setLocState("error");
+      failAcquisition(describeGeoError({ code: -1 }));
       posMsg("Location needs a secure context (https). Opening the file directly from "
         + "Files blocks GPS on iOS. Use ⊕ to set your position by hand, or open the "
-        + "hosted https version.");
+        + "hosted https version." + retainedPositionSuffix());
       return;   // do not call the geolocation API at all in this branch
     }
-    setLocState("acquiring");
+    // posSource is DELIBERATELY left untouched here. Starting a GPS attempt
+    // from a manual or held position must not lose track of it: the marker,
+    // route kilometre and camera all keep showing that position, unchanged,
+    // for as long as acquisition takes. Only a VALID fix (onFix) or a FAILURE
+    // that started from "unset" (failAcquisition) ever changes posSource.
+    gpsLifecycle = "acquiring";
+    currentGeoError = null;    // a fresh attempt supersedes any stale "current" failure
     firstFixDone = false;
+    renderPositionUI();
+    // The label's held-suffix wording ("not live -- refreshing..." vs
+    // "GPS stopped") depends on gpsLifecycle, which just changed without a
+    // new setMe() call -- must be re-rendered explicitly, same reasoning as
+    // failAcquisition()/stopGps().
+    if (me) renderPosition();
     posMsg(me ? "Acquiring a fix — the marker still shows your last known position."
               : "Getting a fix…", true);
     diag.geoRequested = new Date().toISOString();
@@ -905,19 +1194,15 @@
     // A permission-denied error can fire SYNCHRONOUSLY, inside the call to
     // watchPosition() itself, if the browser already knows the answer. That
     // happens before `watchId = navigator.geolocation.watchPosition(...)` has
-    // finished assigning -- so onGeoErr()'s own stopGps() call would act on a
-    // stale watchId and then get silently overwritten by the assignment a
+    // finished assigning -- so onGeoErr()'s own invalidateGps() call would act
+    // on a stale watchId and then get silently overwritten by the assignment a
     // moment later, leaving the UI showing "watching" after an immediate
     // failure. `cancelled` and a per-attempt token close that race.
     // ONE request, not two. watchPosition() already delivers an initial
     // position as soon as one is available -- with maximumAge it will hand
-    // back a recent cached fix immediately, which is the only thing the extra
-    // getCurrentPosition() was buying. Running both created two independent
-    // callback lifecycles over one piece of UI state, and clearWatch() cancels
-    // only the watch: a pending one-shot could still fire after Stop GPS
-    // (resuming "tracking" and moving the camera) or deliver a stale error
-    // that tore down a healthy watch. Collapsing to a single lifecycle removes
-    // that entire class of race rather than papering over it.
+    // back a recent cached fix immediately, which is the only thing a second,
+    // separate getCurrentPosition() call would buy. Running both would create
+    // two independent callback lifecycles over one piece of UI state.
     const myToken = ++gpsToken;
     let cancelled = false;
     const guardedFix = (pos) => { if (myToken === gpsToken) onFix(pos); };
@@ -933,69 +1218,76 @@
       return;
     }
     watchId = wid;
-    // Do NOT unconditionally re-assert "acquiring" here. A fix can be
-    // delivered synchronously from inside watchPosition()/getCurrentPosition()
-    // -- a cached position, or any implementation that does not queue the
-    // callback -- in which case onFix() has already advanced the state to
-    // "tracking" and framed the camera. Overwriting it would leave the button
-    // pulsing "acquiring" forever while tracking was in fact live. Same shape
-    // as the synchronous-error race guarded above.
-    if (locState !== "tracking" && locState !== "error") setLocState("acquiring");
+    // No re-assertion of "acquiring" needed here (unlike the earlier single-
+    // scalar version). gpsLifecycle was set to "acquiring" once, above, before
+    // calling watchPosition(); a synchronous fix moves it on to "tracking" via
+    // onFix() DURING that call, and nothing here touches it afterwards either
+    // way -- so whatever the correct value is, it is already in place.
     $("#pos-stop").hidden = false;
   }
   function stopGps() {
-    // Invalidate the attempt BEFORE clearing the watch. Bumping gpsToken makes
-    // every guarded callback belonging to this attempt a no-op, so anything
-    // already queued by the platform -- or any request clearWatch() does not
-    // cancel -- can no longer touch the UI, the camera or the retained fix.
-    gpsToken++;
-    if (watchId != null) navigator.geolocation.clearWatch(watchId);
-    watchId = null;
-    firstFixDone = false;
-    $("#pos-stop").hidden = true;
-    // "held" rather than "idle" when a fix is already on screen: the marker and
-    // every ahead-calculation remain valid and the label has to say so.
-    setLocState(me ? "held" : "idle");
-    posMsg(me ? "GPS stopped. Last known position kept — ahead distances still use it."
-              : "GPS stopped.", true);
+    invalidateGps();
+    // Stopping demotes a LIVE fix to "held" -- retained, marked not-live.
+    // Manual or an already-held position are left exactly as they were: there
+    // is nothing to demote, and Stop is not a failure, so gpsLifecycle always
+    // settles on "idle", never "error".
+    if (posSource === "gps") posSource = "held";
+    gpsLifecycle = "idle";
+    currentGeoError = null;
+    renderPositionUI();
+    if (me) renderPosition();   // refresh the "not live" label suffix too
+    posMsg(posSource === "manual" ? "GPS stopped. Manual position remains active."
+      : posSource === "held" ? "GPS stopped. Last known position kept — ahead distances still use it."
+      : "GPS stopped.", true);
   }
 
   let firstFixDone = false;
   function onFix(pos) {
-    meSource = "gps";
     const first = !firstFixDone;
+    // Sticky history: the most recent real fix, independent of what happens
+    // to posSource afterwards (held, manual override, a later error).
+    lastGpsFixAccuracy = Math.round(pos.coords.accuracy);
+    lastGpsFixTime = new Date().toISOString();
+    currentGeoError = null;   // a successful fix clears any current error presentation
+    posSource = "gps";
+    gpsLifecycle = "tracking";
+    renderPositionUI();
     setMe(pos.coords.latitude, pos.coords.longitude, pos.coords.accuracy);
-    diag.lastFixAccuracy = Math.round(pos.coords.accuracy);
     if (first) {
       // Move the camera ONCE, on the first valid fix of this watch. Every
       // later update repaints the marker only, so panning and inspecting the
       // area is never fought by the map. Recentring afterwards is an explicit
-      // tap on the location button.
+      // tap on the location button. This is also what makes "first fix
+      // replaces manual/held" work: the very first fix of ANY new watch --
+      // whichever source it started from -- always frames and always takes
+      // over as "gps".
       firstFixDone = true;
       frameOnPosition("first");
     }
-    setLocState("tracking");
     posMsg("", true);
   }
   function onGeoErr(err) {
-    diag.geoError = err.code + ":" + err.message;
-    stopGps();
-    // A failed request must never invent a position: no camera move, no
-    // synthetic coordinates, no km 0. Any previously known fix stays exactly
-    // as it was.
-    setLocState("error");
-    const m = {
-      1: "Location permission denied. On iOS: Settings → Privacy & Security → Location "
-        + "Services → Safari Websites, and allow it for this site. Then tap ◎ again.",
-      2: "Position unavailable — no fix yet. Try again outdoors.",
-      3: "Timed out waiting for a fix."
-    };
-    posMsg(m[err.code] || ("Location error: " + err.message));
+    failAcquisition(describeGeoError(err));
+    posMsg(currentGeoError.message + retainedPositionSuffix());
   }
   function setManual(latlng) {
-    meSource = "manual";
-    setMe(latlng.lat, latlng.lng, null);
-    posMsg("Position set by hand. Tap ◎ for live GPS.", true);
+    // Tapping ⊕ while GPS is acquiring or tracking must stop and invalidate it
+    // FIRST -- otherwise a fix already in flight can silently overwrite the
+    // manual position the moment it arrives. invalidateGps() is idempotent, so
+    // this is safe to call unconditionally even when no watch is running.
+    const wasActive = watchId != null;
+    invalidateGps();
+    posSource = "manual";
+    gpsLifecycle = "idle";
+    currentGeoError = null;   // the user has taken explicit control; any pending failure is moot
+    renderPositionUI();
+    setMe(latlng.lat, latlng.lng, null);   // manual never carries a GPS accuracy
+    // The exact wording from the spec ("GPS tracking stopped") is only true
+    // when a watch was actually running; showing it unconditionally would
+    // claim something happened that didn't, the first time ⊕ is ever tapped.
+    posMsg(wasActive
+      ? "Position set manually. GPS tracking stopped. Tap ◎ to resume."
+      : "Position set manually. Tap ◎ for live GPS.", true);
     openSheet();
   }
   function setMe(lat, lon, acc) {
@@ -1008,7 +1300,12 @@
     } else {
       meMarker.setLatLng(me); meCircle.setLatLng(me).setRadius(acc || 0);
     }
-    meMarker.setStyle({ fillColor: meSource === "manual" ? "#7A3FA0" : "#1462A8" });
+    // "held" stays the GPS blue on purpose: it is still fundamentally a real
+    // GPS fix, just no longer live. That distinction is carried by the button
+    // state and the position label below, not by a third marker colour --
+    // three colours for "GPS / stale GPS / manual" would be harder to read at
+    // a glance than two colours plus text.
+    meMarker.setStyle({ fillColor: posSource === "manual" ? "#7A3FA0" : "#1462A8" });
     meCircle.setStyle({ opacity: acc ? 1 : 0, fillOpacity: acc ? .1 : 0 });
     renderPosition();
     renderNext();
@@ -1033,7 +1330,11 @@
     } else {
       lbl = "On route · " + Math.round(p.off) + " m from the line";
     }
-    if (meSource === "manual") lbl += " · position set by hand";
+    if (posSource === "manual") lbl += " · position set by hand";
+    else if (posSource === "held" && acc != null) {
+      lbl += " · GPS ±" + acc + " m (not live"
+        + (gpsLifecycle === "acquiring" ? " — refreshing…" : " — GPS stopped") + ")";
+    }
     else if (acc != null) lbl += " · GPS ±" + acc + " m";
     if (p.ambiguous) lbl += " · route passes here more than once — check the map";
     $("#pos-lbl").textContent = lbl;
@@ -1246,7 +1547,7 @@
     ctx.moveTo(0, axis + .5); ctx.lineTo(w, axis + .5); ctx.stroke();
     if (me && me.proj) {
       const x = X(me.proj.m);
-      ctx.strokeStyle = meSource === "manual" ? "#7A3FA0" : "#1462A8";
+      ctx.strokeStyle = posSource === "manual" ? "#7A3FA0" : "#1462A8";
       ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(x, top - 6); ctx.lineTo(x, axis + 6); ctx.stroke();
     }
     if (profPin != null) {
@@ -1381,9 +1682,56 @@
       distanceSource: RI.cumSource,
       pois: D.pois.length,
       basemap: diag.basemap, tilesLoaded: tileOK,
+      // ---- category preferences ---------------------------------------
+      // enabledCategories: the set actually in effect right now. source
+      // says how it got there: "default" (nothing saved / first use),
+      // "saved" (valid stored selection, possibly empty on purpose), or
+      // "fallback" (stored data existed but was unusable -- malformed
+      // JSON, wrong schema version, wrong value types, or only unknown
+      // identifiers -- so camping+water was substituted). storageError is
+      // a non-sensitive classification of the last storage failure, if
+      // any; it does not include any stored content.
+      enabledCategories: CATORDER.filter((c) => enabled.has(c)),
+      categoryPrefsSource: catPrefsSource,
+      categoryPrefsSchemaVersion: CAT_PREFS_VERSION,
+      categoryPrefsStorageError: catPrefsStorageError,
       ascentSmoothed: diag.ascentSmoothed, ascentRaw: diag.ascentRaw,
-      lastFixAccuracy: diag.lastFixAccuracy, geoError: diag.geoError,
-      positionSource: meSource, positionKm: me && me.proj ? +me.proj.km.toFixed(3) : null,
+      // ---- position diagnostics -------------------------------------
+      // positionSource and gpsLifecycle are the two REAL, independent fields
+      // -- see the comment above their declaration for why a single combined
+      // scalar cannot represent "a manual/held position is active while GPS
+      // is separately acquiring or has just failed" without losing one fact
+      // or the other. locState is kept as a derived, read-only alias for
+      // anything expecting the old combined six-value vocabulary; it can
+      // never disagree with the two real fields because nothing assigns it
+      // directly -- see derivedPositionState().
+      positionSource: posSource, gpsLifecycle: gpsLifecycle,
+      locState: derivedPositionState(),
+      gpsWatchActive: watchId != null,
+      // activePositionAccuracy: the accuracy of the position CURRENTLY on the
+      // map -- non-null for "gps" (live) and "held" (retained fix, same
+      // number as when it was live), always null for "manual" (an arbitrary
+      // map point has no GPS error radius) and for unset (no usable fix yet).
+      // lastGpsFixAccuracy is sticky history: the accuracy of the most recent
+      // successful fix THIS SESSION, and is never cleared by Stop, a manual
+      // override or an error -- only overwritten by the next real fix. In
+      // "gps"/"held" the two numbers are equal; they answer different
+      // questions ("how good is what's on screen right now" vs. "how good
+      // was the last real GPS reading we ever got").
+      activePositionAccuracy: (posSource === "gps" || posSource === "held")
+        ? (meAcc == null ? null : Math.round(meAcc)) : null,
+      lastGpsFixAccuracy: lastGpsFixAccuracy,
+      lastGpsFixTime: lastGpsFixTime,
+      // currentGeoError: non-null only while a failure is presently relevant
+      // -- cleared by any successful fix (onFix) or by the user taking
+      // explicit control (setManual). null whenever gpsLifecycle is not
+      // "error" AND no manual/held fallback is showing a stale failure.
+      currentGeoError: currentGeoError,
+      // lastGeoError persists across a successful restart on purpose (it is
+      // explicitly namespaced "last", i.e. history) -- only currentGeoError
+      // clearing signals that the immediate problem is resolved.
+      lastGeoError: lastGeoError,
+      positionKm: me && me.proj ? +me.proj.km.toFixed(3) : null,
       positionOffM: me && me.proj ? Math.round(me.proj.off) : null,
       errors: diag.errors.slice(0, 8)
     };
@@ -1406,8 +1754,177 @@
     if (!isSheet()) { sheet.dataset.open = "1"; handle.setAttribute("aria-expanded", "true"); }
     drawProfile();
   }
-  handle.addEventListener("click", () =>
-    (sheet.dataset.open === "1" ? closeSheet() : openSheet()));
+
+  /* ---- handle-only pointer drag ------------------------------------
+     Dragging never assigns sheet.dataset.open directly -- openSheet()/
+     closeSheet() above remain the ONLY place that happens, so the settled
+     state can never drift between the tap path and the drag path. Listeners
+     are attached to #handle only, never #sheet or #sheetbody, so map
+     interaction and content scrolling are untouched. */
+  const SHEET_DRAG = {
+    MOVE_THRESHOLD: 10,      // px of movement before a press becomes a drag at all
+    TOGGLE_FRACTION: 0.35,   // fraction of the open<->closed travel that commits a flip
+    // How long a completed/abandoned gesture suppresses the ONE compatibility
+    // click that may follow it. Bounded, not indefinite: a browser is not
+    // guaranteed to fire that click at all, so a flag that only clears ON a
+    // click can swallow every tap forever if one never arrives. This is a
+    // deadline, re-checked (never re-armed) against Date.now() at click time
+    // -- once it passes, suppression lapses on its own with no timer needed.
+    CLICK_SUPPRESS_MS: 400,
+    // Enter activates on keydown, while Space activates on keyup and may be
+    // held indefinitely. Arm at the event that immediately precedes each
+    // native click, then use a bounded deadline as a stale-state fallback.
+    // This never relies on click.detail/sourceCapabilities, and the marker
+    // is normally consumed synchronously by the resulting native click.
+    // 250ms is measured from Enter-down or Space-up -- never Space-down.
+    KEYBOARD_CLICK_MS: 250
+  };
+  let sheetDrag = null;                // null when idle; see onHandlePointerDown for shape
+  let sheetSuppressClickUntil = 0;     // 0 or an expired timestamp = no suppression pending
+  let sheetKeyboardClickUntil = 0;     // 0 or an expired timestamp = no keyboard click pending
+
+  // Read the sheet's ACTUAL resolved translateY, in px, straight from the
+  // computed style -- this is exactly what app.css's calc() produced
+  // (including env(safe-area-inset-bottom)), so the drag code never
+  // duplicates that formula and can never drift from it.
+  function sheetTranslateY() {
+    const t = getComputedStyle(sheet).transform;
+    if (!t || t === "none") return 0;
+    const m = t.match(/matrix\(([^)]+)\)/);
+    if (!m) return 0;
+    const parts = m[1].split(",").map(Number);
+    return parts.length >= 6 ? parts[5] : 0;
+  }
+  // Measure BOTH the open and closed resolved positions fresh, every time a
+  // gesture starts (never cached across gestures, so an orientation change
+  // or safe-area change between drags can never leave a stale endpoint).
+  // transition is forced off for the instant of measurement, and the
+  // open/closed flip needed to read the *other* state is synchronous and
+  // reverted before the next paint, so it produces no visible animation and
+  // no visible frame -- the same technique sheetPreview()/sheetSettle()
+  // already use to suppress the CSS transition during a live drag.
+  function sheetEndpoints() {
+    const prevTransition = sheet.style.transition;
+    sheet.style.transition = "none";
+    const original = sheet.dataset.open;
+    sheet.dataset.open = "1"; const openY = sheetTranslateY();
+    sheet.dataset.open = "0"; const closedY = sheetTranslateY();
+    sheet.dataset.open = original;
+    sheet.style.transition = prevTransition;
+    return { openY, closedY };
+  }
+  function sheetPreview(px) {
+    sheet.style.transition = "none";
+    sheet.style.transform = "translateY(" + px + "px)";
+  }
+  // Flip the authoritative state, then hand control back to the CSS
+  // transition one frame later so it animates from wherever the live
+  // preview left off to the exact CSS-computed open/closed position --
+  // avoids both a mid-gesture jump and a second, un-transitioned snap.
+  function sheetSettle(openNow) {
+    (openNow ? openSheet : closeSheet)();
+    requestAnimationFrame(() => { sheet.style.transition = ""; sheet.style.transform = ""; });
+  }
+  function onHandlePointerDown(e) {
+    if (!isSheet()) return;                                  // desktop sidebar: no drag
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    if (sheetDrag) return;                                    // an additional pointer: ignore it
+    const { openY, closedY } = sheetEndpoints();
+    const startOpen = sheet.dataset.open === "1";
+    sheetDrag = {
+      id: e.pointerId, startX: e.clientX, startY: e.clientY,
+      lastX: e.clientX, lastY: e.clientY,
+      startOpen, dragging: false, openY, closedY,
+      // The drag follows the pointer one-to-one from wherever the sheet
+      // ACTUALLY is right now, not from an assumed "0" -- so a gesture that
+      // starts mid-transition or on an unusual layout still tracks exactly.
+      startTranslateY: startOpen ? openY : closedY
+    };
+    // Capture immediately, while pointerdown still owns an active pointer.
+    // Waiting until the first move is too late on some touch stacks: by then
+    // the finger has left the handle and pointerup may never reach it.
+    try { handle.setPointerCapture(e.pointerId); } catch (err) {
+      /* Synthetic PointerEvents are not active platform pointers and cannot
+         be captured. Their tests dispatch the complete sequence to #handle. */
+    }
+  }
+  function onHandlePointerMove(e) {
+    if (!sheetDrag || e.pointerId !== sheetDrag.id || sheetDrag.abandoned) return;
+    const dx = e.clientX - sheetDrag.startX, dy = e.clientY - sheetDrag.startY;
+    sheetDrag.lastX = e.clientX; sheetDrag.lastY = e.clientY;
+    if (!sheetDrag.dragging) {
+      if (Math.abs(dx) < SHEET_DRAG.MOVE_THRESHOLD && Math.abs(dy) < SHEET_DRAG.MOVE_THRESHOLD) return;
+      if (Math.abs(dx) >= Math.abs(dy)) { sheetDrag.abandoned = true; return; }  // predominantly horizontal: not a sheet swipe
+      sheetDrag.dragging = true;
+    }
+    e.preventDefault();
+    const lo = Math.min(sheetDrag.openY, sheetDrag.closedY), hi = Math.max(sheetDrag.openY, sheetDrag.closedY);
+    sheetPreview(Math.min(hi, Math.max(lo, sheetDrag.startTranslateY + dy)));
+  }
+  function onHandlePointerUp(e) {
+    if (!sheetDrag || e.pointerId !== sheetDrag.id) return;
+    const drag = sheetDrag;
+    sheetDrag = null;  // relinquish ownership before implicit lostpointercapture
+    const dy = drag.lastY - drag.startY;
+    if (drag.dragging) {
+      sheetSuppressClickUntil = Date.now() + SHEET_DRAG.CLICK_SUPPRESS_MS;
+      const travel = Math.max(1, Math.abs(drag.closedY - drag.openY));
+      const committed = Math.abs(dy) >= travel * SHEET_DRAG.TOGGLE_FRACTION;
+      const openNow = drag.startOpen ? !(committed && dy > 0) : (committed && dy < 0);
+      sheetSettle(openNow);
+    } else if (drag.abandoned) {
+      sheetSuppressClickUntil = Date.now() + SHEET_DRAG.CLICK_SUPPRESS_MS;  // a deliberate horizontal gesture is not a tap either
+    } else if (e.pointerType === "touch" || e.pointerType === "pen") {
+      // A small finger/stylus jitter is still a tap. Do not depend on the UA
+      // synthesising a click after movement: Chrome's touchscreen path may
+      // omit it, and Safari's compatibility-click rules also vary. Settle
+      // here, then consume the optional compatibility click if one follows.
+      sheetSuppressClickUntil = Date.now() + SHEET_DRAG.CLICK_SUPPRESS_MS;
+      sheetSettle(!drag.startOpen);
+    }
+  }
+  function onHandlePointerCancel(e) {
+    if (!sheetDrag || e.pointerId !== sheetDrag.id) return;
+    const drag = sheetDrag;
+    sheetDrag = null;
+    if (drag.dragging) sheetSettle(drag.startOpen);   // restore exactly where the gesture began
+  }
+  handle.addEventListener("pointerdown", onHandlePointerDown);
+  handle.addEventListener("pointermove", onHandlePointerMove);
+  handle.addEventListener("pointerup", onHandlePointerUp);
+  handle.addEventListener("pointercancel", onHandlePointerCancel);
+  // Losing capture mid-drag (e.g. an OS gesture stealing the pointer) is
+  // handled the same way as an explicit cancel: settle back to start. Normal
+  // pointerup clears sheetDrag before the browser implicitly releases capture,
+  // so its resulting event is a no-op -- one settlement per gesture.
+  handle.addEventListener("lostpointercapture", () => {
+    const drag = sheetDrag;
+    sheetDrag = null;
+    if (drag && drag.dragging) sheetSettle(drag.startOpen);
+  });
+  function isSheetSpaceKey(e) { return e.key === " " || e.key === "Spacebar" || e.code === "Space"; }
+  // Native button semantics differ: Enter clicks from keydown, Space from keyup.
+  handle.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      sheetKeyboardClickUntil = Date.now() + SHEET_DRAG.KEYBOARD_CLICK_MS;
+    } else if (isSheetSpaceKey(e)) {
+      sheetKeyboardClickUntil = -1;   // held Space: wait for its activating keyup, however long that takes
+    }
+  });
+  handle.addEventListener("keyup", (e) => {
+    if (isSheetSpaceKey(e) && sheetKeyboardClickUntil === -1) {
+      sheetKeyboardClickUntil = Date.now() + SHEET_DRAG.KEYBOARD_CLICK_MS;
+    }
+  });
+  handle.addEventListener("blur", () => { if (sheetKeyboardClickUntil === -1) sheetKeyboardClickUntil = 0; });
+  handle.addEventListener("click", () => {
+    const isKeyboard = sheetKeyboardClickUntil > 0 && Date.now() < sheetKeyboardClickUntil;
+    sheetKeyboardClickUntil = 0;   // consume the one keyboard marker, or clear an expired/stale one
+    if (!isKeyboard && Date.now() < sheetSuppressClickUntil) {
+      sheetSuppressClickUntil = 0; return;   // one completed gesture, one suppressed compatibility click
+    }
+    sheet.dataset.open === "1" ? closeSheet() : openSheet();
+  });
   window.addEventListener("orientationchange", () =>
     setTimeout(() => { map.invalidateSize(); syncSheet(); }, 350));
 
