@@ -1,6 +1,6 @@
 # Validation
 
-**Core/UI suite: 250 checks, 0 failures.**
+**Core/UI suite: 603 checks, 0 failures.**
 **Isolated service-worker integration suite: 15 checks × 3 consecutive runs, 0 failures.**
 
 Two suites, deliberately. Counts below are stated as *assertions*, not
@@ -14,6 +14,40 @@ Both suites run against private temporary workspaces using headless Chrome via
 **Headless Chrome is not Safari.** Nothing here is evidence of physical iPhone
 behaviour. See "Device-dependent" at the end, and use `DEVICE-CHECKLIST.md`
 for that.
+
+## Release C / CP5: night, power and release overview
+
+The current 603-assertion core/UI result consists of the verified 426-check
+Release B baseline plus 177 CP5 assertions. CP5 covers:
+
+- pre-paint and runtime Light/Dark/System agreement, persistence, malformed
+  records, independent storage failures, contrast, reduced motion and profile
+  canvas repainting;
+- the Screen Wake Lock lifecycle, including pending-request races, stale
+  grants/rejections, Stop GPS, manual takeover, visibility, browser release,
+  preference changes, unsupported/throwing/rejected APIs and duplicate-request
+  prevention;
+- storage durability query/request separation, explicit user activation,
+  truthful unsupported/false/rejected states, in-flight deduplication and the
+  boot-query-versus-user-request race;
+- a generated-build-aware release overview with no private booking details or
+  test controls and a detached, read-only diagnostic snapshot;
+- all 426 earlier position, category, gesture, offline and field-clarity
+  assertions, with the category storage-latch test scoped to its own key and
+  gesture tests waiting for rendered transition endpoints rather than assuming
+  an unloaded animation clock.
+
+The Wake Lock API is stubbed for deterministic lifecycle testing. That proves
+the application state machine, not iOS support or power behaviour on a real
+phone. Those checks remain in `DEVICE-CHECKLIST.md`.
+
+No dark tile provider was added: the UI and elevation profile are themed, but
+the selected third-party basemap keeps its own appearance. This avoids adding
+a new provider, attribution terms, network dependency and offline expectation
+without a separate product decision.
+
+The sections below are retained as the historical validation record for prior
+releases; their smaller counts describe those releases, not the current suite.
 
 ## Fourth pass: location camera behaviour + a second artifact leak
 

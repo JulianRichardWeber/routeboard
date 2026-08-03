@@ -487,6 +487,33 @@
                  pending: bannerPending ? bannerPending.kind : null,
                  suppressed: diag.bannerSuppressed || 0 };
       },
+      // READ-ONLY. No theme/wake-lock mutation hook is exposed: a script
+      // able to flip the theme or forge a wake-lock state would defeat the
+      // point of reporting it honestly. Tests drive these through the real
+      // controls, exactly as a rider would.
+      themeState: function () {
+        return { preference: themePreference, resolved: resolvedTheme,
+                 source: themePreferenceSource, key: THEME_KEY,
+                 version: THEME_VERSION, color: THEME_COLOR[resolvedTheme],
+                 storageError: themeSlot.error };
+      },
+      wakeState: function () {
+        return { supported: wakeSupported(), preference: wakePreference,
+                 preferenceSource: wakePreferenceSource,
+                 requested: wakeRequested, active: wakeActive(),
+                 inFlight: wakeInFlight, generation: wakeGeneration,
+                 requests: wakeRequestCount, lastEvent: wakeLastEvent,
+                 error: wakeError, storageError: wakeSlot.error };
+      },
+      storageState: function () {
+        return { supported: storagePersistSupported, requested: storagePersistRequested,
+                 granted: storagePersistGranted, queryInFlight: storagePersistQueryInFlight,
+                 requestInFlight: storagePersistInFlight, error: storagePersistError };
+      },
+      // Return a detached snapshot: callers may inspect it, but mutating the
+      // returned object can never alter the release copy or diagnostics.
+      release: function () { return JSON.parse(JSON.stringify(RELEASE)); },
+      profileToken: token,
       markerStyle: markerStyle,
       leafletStyle: leafletStyle,
       styleSwatch: styleSwatch,
@@ -1151,6 +1178,12 @@
   // into a no-op when it eventually fires. Idempotent: safe to call when no
   // watch is running.
   function invalidateGps() {
+    // The single choke point for every path that ends a GPS watch -- Stop
+    // GPS, a manual-position takeover and a terminal GPS error all route
+    // through here. Releasing the wake lock at this one place is what makes
+    // "stopping tracking always releases it" structurally true rather than
+    // three call sites that have to be kept in agreement by hand.
+    releaseWakeLock("released-gps-ended");
     gpsToken++;
     if (watchId != null) navigator.geolocation.clearWatch(watchId);
     watchId = null;
@@ -1252,6 +1285,11 @@
     posSource = "gps";
     gpsLifecycle = "tracking";
     renderPositionUI();
+    // Requested here, on a real fix, rather than at startGps(): "acquiring"
+    // is not tracking, and a watch that never produces a fix must not hold
+    // the screen on. requestWakeLock() is idempotent while a lock is held,
+    // so the repeated fixes of a live watch do not create a second sentinel.
+    requestWakeLock("gps-tracking");
     setMe(pos.coords.latitude, pos.coords.longitude, pos.coords.accuracy);
     if (first) {
       // Move the camera ONCE, on the first valid fix of this watch. Every
@@ -1521,6 +1559,16 @@
     $("#prof-read").textContent = "—";
     drawProfile();
   }
+  /* Resolve a CSS custom property for canvas painting. A <canvas> gets no
+     cascade, so every colour it draws has to be read out of the stylesheet
+     explicitly at paint time -- and re-read on each repaint, which is what
+     makes a theme change actually reach the profile. */
+  function token(name, fallback) {
+    try {
+      const v = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+      return v || fallback;
+    } catch (e) { return fallback; }
+  }
   function drawProfile() {
     const cv = $("#cv"), w = cv.clientWidth, h = cv.clientHeight;
     if (!w || !h) return;
@@ -1539,23 +1587,31 @@
     ctx.beginPath(); ctx.moveTo(0, axis);
     for (let i = 0; i < N; i++) ctx.lineTo(X(xs[i]), Y(ys[i]));
     ctx.lineTo(w, axis); ctx.closePath();
-    ctx.fillStyle = "rgba(42,113,72,.16)"; ctx.fill();
+    ctx.fillStyle = token("--prof-fill", "rgba(42,113,72,.16)"); ctx.fill();
     ctx.beginPath();
     for (let i = 0; i < N; i++) { const x = X(xs[i]), y = Y(ys[i]); i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); }
-    ctx.strokeStyle = "#2A7148"; ctx.lineWidth = 1.3; ctx.stroke();
-    ctx.strokeStyle = "#BFC9BC"; ctx.beginPath();
+    ctx.strokeStyle = token("--prof-line", "#2A7148"); ctx.lineWidth = 1.3; ctx.stroke();
+    ctx.strokeStyle = token("--rule", "#BFC9BC"); ctx.beginPath();
     ctx.moveTo(0, axis + .5); ctx.lineTo(w, axis + .5); ctx.stroke();
     if (me && me.proj) {
       const x = X(me.proj.m);
-      ctx.strokeStyle = posSource === "manual" ? "#7A3FA0" : "#1462A8";
+      // Decision, made explicitly and asserted in the suite: the profile
+      // cursors use the THEME tokens, not the map marker's fixed values.
+      // The strip is app chrome drawn on a themed field, so at the light
+      // values it would sit near-invisibly on the dark ground; the map
+      // marker keeps its fixed value because it is drawn over basemap tiles
+      // that stay light in both themes. Hue is identical either way, so
+      // blue still means GPS and purple still means manual.
+      ctx.strokeStyle = posSource === "manual"
+        ? token("--pin", "#7A3FA0") : token("--gps", "#1462A8");
       ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(x, top - 6); ctx.lineTo(x, axis + 6); ctx.stroke();
     }
     if (profPin != null) {
       const x = X(profPin);
-      ctx.strokeStyle = "#D2481B"; ctx.lineWidth = 2;
+      ctx.strokeStyle = token("--route", "#D2481B"); ctx.lineWidth = 2;
       ctx.beginPath(); ctx.moveTo(x, top - 6); ctx.lineTo(x, axis + 6); ctx.stroke();
     }
-    ctx.fillStyle = "#4E5A54"; ctx.font = "10px ui-monospace,Menlo,monospace";
+    ctx.fillStyle = token("--ink60", "#4E5A54"); ctx.font = "10px ui-monospace,Menlo,monospace";
     for (let k = 0; k <= RI.total / 1000; k += 200) {
       const x = X(k * 1000);
       ctx.fillRect(x, axis + 2, 1, 4);
@@ -1731,6 +1787,38 @@
       // explicitly namespaced "last", i.e. history) -- only currentGeoError
       // clearing signals that the immediate problem is resolved.
       lastGeoError: lastGeoError,
+      // ---- theme (CP5) -------------------------------------------------
+      // themePreference is what the rider chose; resolvedTheme is what is
+      // actually painted. They differ whenever the preference is "system".
+      themePreference: themePreference,
+      resolvedTheme: resolvedTheme,
+      themePreferenceSource: themePreferenceSource,
+      themePreferenceSchemaVersion: THEME_VERSION,
+      themePreferenceStorageError: themeSlot.error,
+      systemPrefersDark: darkMq ? !!darkMq.matches : null,
+      // ---- screen wake lock (CP5) --------------------------------------
+      // Four separate facts, deliberately not collapsed: the API exists;
+      // the rider wants it; we asked; a real un-released sentinel exists.
+      // wakeLockActive is computed from the sentinel itself, never inferred.
+      wakeLockSupported: wakeSupported(),
+      wakeLockPreference: wakePreference,
+      wakeLockPreferenceSource: wakePreferenceSource,
+      wakeLockRequested: wakeRequested,
+      wakeLockActive: wakeActive(),
+      wakeLockInFlight: wakeInFlight,
+      wakeLockRequestCount: wakeRequestCount,
+      wakeLockLastEvent: wakeLastEvent,
+      wakeLockError: wakeError,
+      wakeLockPreferenceStorageError: wakeSlot.error,
+      // ---- storage durability (CP5) ------------------------------------
+      // Browser eviction policy, NOT whether our preferences saved.
+      storagePersistenceSupported: storagePersistSupported,
+      storagePersistenceRequested: storagePersistRequested,
+      storagePersistenceGranted: storagePersistGranted,
+      storagePersistenceQueryInFlight: storagePersistQueryInFlight,
+      storagePersistenceRequestInFlight: storagePersistInFlight,
+      storagePersistenceError: storagePersistError,
+      release: RELEASE.name,
       positionKm: me && me.proj ? +me.proj.km.toFixed(3) : null,
       positionOffM: me && me.proj ? Math.round(me.proj.off) : null,
       errors: diag.errors.slice(0, 8)
@@ -1969,11 +2057,552 @@
     });
   }
 
+
+  /* ==================================================================
+     CP5 -- theme, screen wake lock, storage durability, release notes.
+
+     All four are independent of the route payload, so they initialise from
+     the DOM directly rather than from boot(). That is deliberate: if
+     data.json ever fails to load, the board still themes itself correctly,
+     still reports honestly in Info, and still lets the rider change the
+     setting -- the failure is confined to the route, not the whole UI.
+     ================================================================== */
+
+  /* ---- namespaced, per-slot storage ---------------------------------
+     Each preference slot gets its OWN broken-storage latch and its OWN
+     error classification. The category-preference code above keeps its own
+     latch untouched (CP3), and nothing here can set it. That independence
+     is a requirement, not an accident: a quota failure while writing the
+     theme must not silently stop category preferences from ever being read
+     again, and vice versa. Asserted directly by the suite. */
+  function makeStorageSlot(key, version) {
+    return {
+      key: key, version: version,
+      error: null,        // null | "unavailable" | "read" | "write"
+      broken: false,      // this slot only -- never shared
+      read: function () {
+        if (this.broken) return undefined;
+        try {
+          if (typeof window.localStorage === "undefined" || window.localStorage === null) {
+            this.broken = true; this.error = "unavailable"; return undefined;
+          }
+          return window.localStorage.getItem(this.key);
+        } catch (e) { this.broken = true; this.error = "read"; return undefined; }
+      },
+      write: function (obj) {
+        if (this.broken) return false;
+        try {
+          window.localStorage.setItem(this.key, JSON.stringify(obj));
+          return true;
+        } catch (e) { this.broken = true; this.error = "write"; return false; }
+      }
+    };
+  }
+
+  /* ---------------- theme ---------------- */
+  // Kept in sync with the pre-paint bootstrap in index.html by test, not by
+  // hope: the suite asserts the bootstrap literal and this constant match.
+  const THEME_KEY = "routeboard:theme";
+  const THEME_VERSION = 1;
+  const THEME_CHOICES = ["system", "light", "dark"];
+  // Must equal the --paper value each theme resolves to; asserted.
+  const THEME_COLOR = { light: "#E9EDE7", dark: "#111714" };
+  const themeSlot = makeStorageSlot(THEME_KEY, THEME_VERSION);
+
+  let themePreference = "system";
+  let themePreferenceSource = "default";   // "default" | "saved" | "fallback"
+  let resolvedTheme = "light";
+  let darkMq = null;
+  try { darkMq = window.matchMedia("(prefers-color-scheme: dark)"); } catch (e) { darkMq = null; }
+
+  function systemTheme() {
+    return (darkMq && darkMq.matches) ? "dark" : "light";
+  }
+  function loadThemePreference() {
+    const raw = themeSlot.read();
+    if (raw === undefined) { themePreferenceSource = "fallback"; return "system"; }
+    if (raw === null) { themePreferenceSource = "default"; return "system"; }
+    let parsed;
+    try { parsed = JSON.parse(raw); }
+    catch (e) { themePreferenceSource = "fallback"; return "system"; }
+    const okShape = parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      && parsed.v === THEME_VERSION && typeof parsed.theme === "string"
+      && THEME_CHOICES.indexOf(parsed.theme) >= 0;
+    if (!okShape) { themePreferenceSource = "fallback"; return "system"; }
+    themePreferenceSource = "saved";
+    return parsed.theme;
+  }
+
+  /* The ONE place the resolved theme is published. Every output that has to
+     agree -- the document attribute, the UA colour-scheme hint, the PWA/
+     browser theme-color, the settings control and the <canvas> profile --
+     is written here, so they cannot drift by one of them being forgotten at
+     a call site. */
+  function applyTheme() {
+    resolvedTheme = themePreference === "system" ? systemTheme() : themePreference;
+    const el = document.documentElement;
+    el.setAttribute("data-theme", resolvedTheme);
+    el.style.colorScheme = resolvedTheme;
+    const m = document.getElementById("theme-color");
+    if (m) m.setAttribute("content", THEME_COLOR[resolvedTheme]);
+    renderThemeControls();
+    // A canvas holds pixels, not styles: CSS custom properties cannot reach
+    // it, so it must be repainted explicitly on every theme change.
+    if (typeof RI !== "undefined" && RI) drawProfile();
+  }
+
+  function setThemePreference(pref, persist) {
+    if (THEME_CHOICES.indexOf(pref) < 0) return;
+    themePreference = pref;
+    if (persist !== false) {
+      const ok = themeSlot.write({ v: THEME_VERSION, theme: pref });
+      if (ok) themePreferenceSource = "saved";
+      else themePreferenceSource = "memory";
+    }
+    applyTheme();
+  }
+
+  const THEME_LABEL = { system: "System", light: "Light", dark: "Dark" };
+  function renderThemeControls() {
+    const wrap = document.getElementById("themectl");
+    if (!wrap) return;
+    if (!wrap.dataset.built) {
+      let h = "";
+      THEME_CHOICES.forEach((t) => {
+        h += '<label class="seg"><input type="radio" name="rb-theme" value="' + t + '"'
+          + (themePreference === t ? " checked" : "") + '><span>' + THEME_LABEL[t] + "</span></label>";
+      });
+      wrap.innerHTML = h;
+      wrap.dataset.built = "1";
+      Array.prototype.forEach.call(wrap.querySelectorAll("input"), (inp) => {
+        inp.addEventListener("change", () => {
+          if (inp.checked) setThemePreference(inp.value, true);
+        });
+      });
+    }
+    Array.prototype.forEach.call(wrap.querySelectorAll("input"), (inp) => {
+      inp.checked = inp.value === themePreference;
+    });
+    const note = document.getElementById("theme-note");
+    if (note) {
+      note.textContent = themePreference === "system"
+        ? "Following your device setting — currently " + resolvedTheme + "."
+        : "Set to " + THEME_LABEL[themePreference].toLowerCase()
+          + ". Your device setting is ignored until you choose System again.";
+    }
+  }
+
+  function initTheme() {
+    themePreference = loadThemePreference();
+    applyTheme();
+    const onSystemChange = () => {
+      // The guard IS the requirement: an explicit Light or Dark choice must
+      // survive the operating system changing underneath it.
+      if (themePreference === "system") applyTheme();
+    };
+    if (darkMq) {
+      if (typeof darkMq.addEventListener === "function") darkMq.addEventListener("change", onSystemChange);
+      else if (typeof darkMq.addListener === "function") darkMq.addListener(onSystemChange);
+    }
+  }
+
+  /* ---------------- screen wake lock ----------------
+     What this can and cannot do, stated once so the UI copy and the code
+     agree: it asks the browser to keep the screen on WHILE this page is
+     visible and GPS is actively tracking. It is not background execution,
+     it does not keep GPS running when the page is hidden, and it cannot
+     defeat the rider locking the phone by hand. The operating system may
+     take the lock away at any time (low battery is the common case), which
+     is a normal event here, not an error. */
+  const WAKE_KEY = "routeboard:wakeLock";
+  const WAKE_VERSION = 1;
+  const WAKE_DEFAULT = true;                 // confirmed product decision
+  const wakeSlot = makeStorageSlot(WAKE_KEY, WAKE_VERSION);
+
+  let wakePreference = WAKE_DEFAULT;
+  let wakePreferenceSource = "default";
+  let wakeSentinel = null;         // the REAL sentinel, or null. Never a proxy.
+  let wakeInFlight = false;
+  let wakeGeneration = 0;          // invalidates an async request that belongs to an older lifecycle
+  let wakeRequested = false;       // an application request has been attempted
+  let wakeRequestCount = 0;        // proves no duplicate requests
+  let wakeLastEvent = "idle";
+  let wakeError = null;
+
+  function wakeSupported() {
+    try {
+      return !!(navigator.wakeLock && typeof navigator.wakeLock.request === "function");
+    } catch (e) { return false; }
+  }
+  // The only honest definition: a sentinel object exists AND the browser has
+  // not released it. Never inferred from "we asked and nothing threw".
+  function wakeActive() {
+    return !!(wakeSentinel && wakeSentinel.released === false);
+  }
+  // Tracking means TRACKING -- not "acquiring", not a retained "held" fix,
+  // not a manual position. A position on screen is not a reason to burn the
+  // battery keeping the screen lit.
+  function wakeConditionsMet() {
+    return wakePreference === true
+      && gpsLifecycle === "tracking"
+      && document.visibilityState !== "hidden"
+      && wakeSupported();
+  }
+  function describeWakeError(e) {
+    if (!e) return "unknown";
+    const name = e.name || "Error";
+    const msg = String(e.message || "").slice(0, 100);
+    return msg ? name + ": " + msg : name;
+  }
+
+  function requestWakeLock(reason) {
+    if (!wakeSupported()) { wakeLastEvent = "unsupported"; renderWakeUI(); return; }
+    if (!wakePreference) { wakeLastEvent = "skipped-preference-off"; renderWakeUI(); return; }
+    if (gpsLifecycle !== "tracking") { wakeLastEvent = "skipped-not-tracking"; renderWakeUI(); return; }
+    if (document.visibilityState === "hidden") { wakeLastEvent = "skipped-hidden"; renderWakeUI(); return; }
+    if (wakeActive()) { wakeLastEvent = "already-held"; renderWakeUI(); return; }
+    if (wakeInFlight) { wakeLastEvent = "already-requesting"; renderWakeUI(); return; }
+
+    wakeInFlight = true;
+    const generation = wakeGeneration;
+    wakeRequested = true;
+    wakeRequestCount++;
+    wakeLastEvent = "requested:" + (reason || "unspecified");
+    wakeError = null;
+    renderWakeUI();
+
+    let pr;
+    try { pr = navigator.wakeLock.request("screen"); }
+    catch (e) {
+      wakeInFlight = false; wakeError = describeWakeError(e);
+      wakeLastEvent = "denied"; renderWakeUI(); return;
+    }
+    Promise.resolve(pr).then((sentinel) => {
+      wakeInFlight = false;
+      if (!sentinel) {
+        if (generation !== wakeGeneration) {
+          if (wakeConditionsMet()) requestWakeLock("state-changed");
+          return;
+        }
+        wakeLastEvent = "denied"; wakeError = "no sentinel returned"; renderWakeUI(); return;
+      }
+      // The request is asynchronous, so the world may have moved on while it
+      // was in flight -- Stop GPS, a hidden tab, the preference turned off.
+      // Honour the CURRENT state, not the state at request time.
+      if (generation !== wakeGeneration || !wakeConditionsMet() || sentinel.released === true) {
+        try { Promise.resolve(sentinel.release()).catch(() => {}); } catch (e) {}
+        // A former lifecycle must not overwrite the diagnostic state of the
+        // current one. If tracking restarted while this request was pending,
+        // start one request for the current generation after disposing of it.
+        if (generation === wakeGeneration) {
+          wakeLastEvent = sentinel.released === true ? "released-before-observed" : "released-stale-grant";
+          renderWakeUI();
+        }
+        if (wakeConditionsMet()) requestWakeLock("state-changed");
+        return;
+      }
+      wakeSentinel = sentinel;
+      try {
+        sentinel.addEventListener("release", function () { onSentinelReleased(sentinel); });
+      } catch (e) { /* a browser without addEventListener on the sentinel */ }
+      wakeLastEvent = "acquired";
+      renderWakeUI();
+    }, (err) => {
+      // Rejection is normal (denied, low power, no visible screen). It must
+      // never touch GPS state -- nothing in this handler does.
+      wakeInFlight = false;
+      if (generation !== wakeGeneration) {
+        if (wakeConditionsMet()) requestWakeLock("state-changed");
+        return;
+      }
+      wakeError = describeWakeError(err);
+      wakeLastEvent = "denied";
+      renderWakeUI();
+    });
+  }
+
+  // Fired when the BROWSER releases the lock. Our own release() nulls the
+  // field first, so the sentinel that fires is no longer the current one and
+  // this correctly does nothing -- that is how the two paths stay distinct.
+  function onSentinelReleased(sentinel) {
+    if (sentinel !== wakeSentinel) return;
+    wakeSentinel = null;
+    wakeLastEvent = "released-by-system";
+    renderWakeUI();
+  }
+
+  function releaseWakeLock(reason) {
+    // A request cannot be cancelled at the browser API, but its result can be
+    // made stale. Keep wakeInFlight true until that promise settles so only
+    // one physical request exists at a time; its completion will then start a
+    // request for the new generation if tracking has since restarted.
+    wakeGeneration++;
+    const s = wakeSentinel;
+    wakeSentinel = null;
+    if (!s) {
+      if (wakeInFlight) {
+        wakeLastEvent = (reason || "released-by-app") + "-pending";
+        renderWakeUI();
+      }
+      return;
+    }
+    try { Promise.resolve(s.release()).catch(() => {}); } catch (e) {}
+    wakeLastEvent = reason || "released-by-app";
+    renderWakeUI();
+  }
+
+  function loadWakePreference() {
+    const raw = wakeSlot.read();
+    if (raw === undefined) { wakePreferenceSource = "fallback"; return WAKE_DEFAULT; }
+    if (raw === null) { wakePreferenceSource = "default"; return WAKE_DEFAULT; }
+    let parsed;
+    try { parsed = JSON.parse(raw); }
+    catch (e) { wakePreferenceSource = "fallback"; return WAKE_DEFAULT; }
+    const okShape = parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      && parsed.v === WAKE_VERSION && typeof parsed.enabled === "boolean";
+    if (!okShape) { wakePreferenceSource = "fallback"; return WAKE_DEFAULT; }
+    wakePreferenceSource = "saved";
+    return parsed.enabled;
+  }
+  function setWakePreference(on) {
+    wakePreference = !!on;
+    if (wakeSlot.write({ v: WAKE_VERSION, enabled: wakePreference })) wakePreferenceSource = "saved";
+    else wakePreferenceSource = "memory";
+    if (wakePreference) requestWakeLock("preference-enabled");
+    else releaseWakeLock("released-preference-disabled");
+    renderWakeUI();
+  }
+
+  function wakeStatusText() {
+    if (!wakeSupported()) {
+      return "This browser cannot keep the screen awake. Everything else works normally.";
+    }
+    if (!wakePreference) return "Off — the screen dims and locks as usual.";
+    if (wakeActive()) return "On and active — the screen stays awake while this page is visible and GPS is tracking.";
+    if (gpsLifecycle !== "tracking") return "On — the screen will be kept awake once GPS is tracking.";
+    if (wakeInFlight) return "On — requesting permission to keep the screen awake.";
+    if (wakeError) return "On, but the browser did not grant it this time. GPS is unaffected.";
+    if (wakeLastEvent === "released-by-system" || wakeLastEvent === "released-before-observed") {
+      return "On, but the browser released it. GPS is unaffected.";
+    }
+    return "On — ready to keep the screen awake while tracking.";
+  }
+  function renderWakeUI() {
+    const wrap = document.getElementById("wakectl");
+    if (!wrap) return;
+    const supported = wakeSupported();
+    if (!wrap.dataset.built) {
+      wrap.innerHTML = '<label class="setrow"><input type="checkbox" id="wake-toggle">'
+        + "<span>Keep screen awake while tracking</span></label>"
+        + '<p class="status" id="wake-status"></p>';
+      wrap.dataset.built = "1";
+      const t = wrap.querySelector("#wake-toggle");
+      t.addEventListener("change", () => setWakePreference(t.checked));
+    }
+    const t = wrap.querySelector("#wake-toggle");
+    t.checked = !!wakePreference && supported;
+    // Real disabled state, not just a dimmed look: an unavailable control
+    // must be unavailable to a keyboard and to assistive technology too.
+    t.disabled = !supported;
+    t.setAttribute("aria-disabled", String(!supported));
+    const st = wrap.querySelector("#wake-status");
+    st.textContent = wakeStatusText();
+    st.setAttribute("data-tone", wakeActive() ? "on" : "off");
+  }
+
+  function initWakeLock() {
+    wakePreference = loadWakePreference();
+    if (!wakeSupported()) wakeLastEvent = "unsupported";
+    renderWakeUI();
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "hidden") {
+        // The browser releases the lock on hide anyway; releasing it
+        // ourselves keeps our own state truthful instead of leaving a
+        // sentinel we would then wrongly report as active.
+        releaseWakeLock("released-document-hidden");
+        return;
+      }
+      // Reacquire ONLY if every condition still holds. In particular this is
+      // what stops a lock reappearing after Stop GPS: gpsLifecycle is no
+      // longer "tracking", so wakeConditionsMet() is false.
+      if (wakeConditionsMet() && !wakeActive()) requestWakeLock("visible-again");
+    });
+  }
+
+  /* ---------------- storage durability ----------------
+     Distinct from the preference persistence above: this is whether the
+     BROWSER promises not to evict the offline cache, not whether we managed
+     to save a setting. Never conflated in the UI or the diagnostics. */
+  let storagePersistSupported = false;
+  let storagePersistRequested = false;
+  let storagePersistGranted = false;
+  let storagePersistError = null;
+  let storagePersistInFlight = false;
+  let storagePersistQueryInFlight = false;
+  let storagePersistEpoch = 0;     // prevents an older persisted() result overwriting a newer persist()
+
+  function storageApi() {
+    try { return navigator.storage || null; } catch (e) { return null; }
+  }
+  function initStoragePersistence() {
+    const st = storageApi();
+    storagePersistSupported = !!(st && typeof st.persisted === "function"
+      && typeof st.persist === "function");
+    renderStorageUI();
+    if (!st || typeof st.persisted !== "function") return;
+    // Query only. A persist() request on boot would prompt in some browsers,
+    // which is not something to spring on someone opening a map.
+    let q;
+    const epoch = ++storagePersistEpoch;
+    storagePersistQueryInFlight = true;
+    try { q = st.persisted(); }
+    catch (e) {
+      storagePersistQueryInFlight = false;
+      storagePersistError = "persisted: " + describeWakeError(e);
+      renderStorageUI(); return;
+    }
+    Promise.resolve(q).then((v) => {
+      if (epoch !== storagePersistEpoch) return;
+      storagePersistQueryInFlight = false;
+      storagePersistGranted = v === true;   // never "not false"
+      renderStorageUI();
+    }, (e) => {
+      if (epoch !== storagePersistEpoch) return;
+      storagePersistQueryInFlight = false;
+      storagePersistError = "persisted: " + describeWakeError(e);
+      renderStorageUI();
+    });
+  }
+  function requestStoragePersistence() {
+    const st = storageApi();
+    if (!st || typeof st.persist !== "function") {
+      storagePersistError = "unsupported"; renderStorageUI(); return;
+    }
+    if (storagePersistGranted) return;      // already durable: never re-ask
+    if (storagePersistInFlight) return;     // no parallel duplicates
+    // Supersede the boot query. Its promise may still settle, but its epoch
+    // can no longer overwrite the explicit user's newer answer.
+    storagePersistEpoch++;
+    storagePersistQueryInFlight = false;
+    storagePersistInFlight = true;
+    storagePersistRequested = true;
+    storagePersistError = null;
+    renderStorageUI();
+    let q;
+    try { q = st.persist(); }
+    catch (e) {
+      storagePersistInFlight = false;
+      storagePersistError = "persist: " + describeWakeError(e);
+      renderStorageUI(); return;
+    }
+    Promise.resolve(q).then((v) => {
+      storagePersistInFlight = false;
+      storagePersistGranted = v === true;
+      renderStorageUI();
+    }, (e) => {
+      storagePersistInFlight = false;
+      storagePersistError = "persist: " + describeWakeError(e);
+      renderStorageUI();
+    });
+  }
+  function storageStatusText() {
+    if (!storagePersistSupported) {
+      return "This browser does not report storage durability. The offline copy still works; "
+        + "the system may clear it if space runs short.";
+    }
+    if (storagePersistGranted) return "Granted — the browser has marked this board's offline data as persistent.";
+    if (storagePersistInFlight) return "Asking the browser to keep the offline data…";
+    if (storagePersistQueryInFlight) return "Checking whether the browser already protects the offline data…";
+    if (storagePersistError) return "The browser could not answer. The offline copy still works.";
+    if (storagePersistRequested) return "Not granted. The offline copy still works, but the system may clear it if space runs short.";
+    return "Not marked persistent. The offline copy still works, but the system may clear it if space runs short.";
+  }
+  function renderStorageUI() {
+    const wrap = document.getElementById("storagectl");
+    if (!wrap) return;
+    if (!wrap.dataset.built) {
+      wrap.innerHTML = '<p class="status" id="storage-status"></p>'
+        + '<button class="btn ghost" id="storage-ask">Ask the browser to keep offline data</button>';
+      wrap.dataset.built = "1";
+      wrap.querySelector("#storage-ask").addEventListener("click", requestStoragePersistence);
+    }
+    wrap.querySelector("#storage-status").textContent = storageStatusText();
+    const b = wrap.querySelector("#storage-ask");
+    const unavailable = !storagePersistSupported || storagePersistGranted || storagePersistInFlight;
+    b.disabled = unavailable;
+    b.setAttribute("aria-disabled", String(unavailable));
+    b.hidden = false;
+  }
+
+  /* ---------------- release overview ----------------
+     One structured constant, rendered in one place. The build marker is read
+     from the document at render time and never written here, so it cannot go
+     stale; the suite asserts that no 12-hex literal appears in this block and
+     that what is shown equals the document's real marker. */
+  const RELEASE = {
+    name: "Release C",
+    tagline: "Night reading, screen-awake tracking and a clearer Info tab.",
+    features: [
+      "The full 1,187 km route, its elevation profile and every point of interest, all held on the device.",
+      "Works with no signal at all after one successful load — the route, the profile, your position and every distance ahead.",
+      "Your position from live GPS, or set by hand with ⊕ when GPS is unavailable.",
+      "“Ahead” distances measured along the route, not in a straight line.",
+      "Marker shape and fill carry meaning as well as colour, so the map still reads in greyscale."
+    ],
+    whatsNew: [
+      "Light, dark and system themes, applied across the whole board including the elevation profile.",
+      "An option to keep the screen awake while GPS is tracking.",
+      "An honest report of whether the browser has marked the offline copy as persistent.",
+      "This overview, so the build you are holding says what it is."
+    ],
+    ownership: [
+      "GPS and a manual position never fight: a manual position stops tracking, and the next GPS fix takes over again.",
+      "Stopping GPS keeps your last fix, so distances ahead keep working.",
+      "Which categories you show is remembered between visits.",
+      "The bottom sheet can be dragged as well as tapped."
+    ],
+    limits: [
+      "Keeping the screen awake only applies while this page is visible on screen.",
+      "The operating system may release it at any time — low battery is the usual reason.",
+      "It does not create background GPS: tracking does not continue when the page is hidden.",
+      "Locking the phone by hand still turns the screen off, as it should.",
+      "Basemap tiles are never stored offline; the board falls back to a plain grid without them.",
+      "Point data is an OpenStreetMap snapshot, not a live feed — phone ahead before relying on it."
+    ]
+  };
+  function renderRelease() {
+    const el = document.getElementById("release");
+    if (!el) return;
+    const list = (items, cls) => '<ul' + (cls ? ' class="' + cls + '"' : "") + ">"
+      + items.map((t) => "<li>" + esc(t) + "</li>").join("") + "</ul>";
+    const build = body.dataset.build && body.dataset.build !== "__BUILD__"
+      ? body.dataset.build : "development build";
+    el.innerHTML = "<h4>" + esc(RELEASE.name) + "</h4>"
+      + '<p class="build">Build <span class="num">' + esc(build) + "</span> · "
+      + esc(RELEASE.tagline) + "</p>"
+      + "<h5>What's new</h5>" + list(RELEASE.whatsNew)
+      + "<h5>What this board does</h5>" + list(RELEASE.features)
+      + "<h5>Position and preferences</h5>" + list(RELEASE.ownership)
+      + "<h5>Please note</h5>" + list(RELEASE.limits, "limits");
+  }
+
+  function initCP5() {
+    initTheme();
+    initWakeLock();
+    initStoragePersistence();
+    renderRelease();
+  }
+
   /* ---------------- load ---------------- */
   function fail(msg) {
     document.getElementById("map").innerHTML =
       '<div style="padding:24px;font:16px system-ui">' + esc(msg) + "</div>";
   }
+  // Runs BEFORE the route payload is touched, and outside boot(): the theme,
+  // the setting and the Info copy must all work even if data.json never
+  // arrives. drawProfile() is guarded on RI for exactly that reason.
+  initCP5();
+
   if (window.RB_INLINE_DATA) {
     boot(window.RB_INLINE_DATA);
   } else {

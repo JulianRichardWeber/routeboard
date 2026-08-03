@@ -3,10 +3,51 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="color-scheme" content="light">
-<meta name="theme-color" content="#E9EDE7">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" id="theme-color" content="#E9EDE7">
 <meta name="apple-mobile-web-app-title" content="Route Board">
 <title>Route Board · Greußenheim → Cherbourg</title>
+<script>
+/* Pre-paint theme bootstrap. Runs before any stylesheet is applied so the
+   first painted frame is already the correct theme -- app.js loads at the end
+   of <body> and would repaint a light shell dark, which is exactly the flash
+   this avoids.
+
+   Deliberately minimal: it RESOLVES nothing that app.js does not re-resolve
+   authoritatively a moment later, and it owns no state. app.js remains the
+   single source of truth for the preference, the diagnostics and every
+   subsequent change; this only paints the first frame. Any failure at all
+   falls through to the system resolution, never to a stored value it could
+   not verify -- so a corrupt entry can never pin the wrong theme on screen.
+
+   The key and schema version are asserted against app.js's constants by the
+   test suite, so the two cannot silently drift apart. */
+(function () {
+  var KEY = "routeboard:theme", VERSION = 1;
+  var pref = "system";
+  try {
+    var raw = window.localStorage.getItem(KEY);
+    if (raw) {
+      var p = JSON.parse(raw);
+      if (p && typeof p === "object" && !Array.isArray(p) && p.v === VERSION
+          && (p.theme === "light" || p.theme === "dark" || p.theme === "system")) {
+        pref = p.theme;
+      }
+    }
+  } catch (e) { pref = "system"; }
+  var resolved = pref;
+  if (pref === "system") {
+    var mq = null;
+    try { mq = window.matchMedia("(prefers-color-scheme: dark)"); } catch (e) { mq = null; }
+    resolved = (mq && mq.matches) ? "dark" : "light";
+  }
+  var el = document.documentElement;
+  el.setAttribute("data-theme", resolved);
+  el.style.colorScheme = resolved;
+  var m = document.getElementById("theme-color");
+  if (m) m.setAttribute("content", resolved === "dark" ? "#111714" : "#E9EDE7");
+})();
+</script>
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="apple-touch-icon" sizes="180x180" href="icon-180.png">
 <link rel="icon" type="image/png" sizes="192x192" href="icon-192.png">
@@ -14,7 +55,7 @@
 <link rel="stylesheet" href="leaflet.css">
 <link rel="stylesheet" href="app.css">
 </head>
-<body data-standalone="0" data-base="/routeboard/" data-build="13daf7e65b24">
+<body data-standalone="0" data-base="/routeboard/" data-build="8da7806a8f91">
 
 <div id="app">
   <div id="map" role="application" aria-label="Route map"></div>
@@ -106,7 +147,20 @@
       </section>
 
       <section class="panel" data-panel="info" hidden>
-        <p class="eyebrow">Legend</p>
+        <p class="eyebrow">This release</p>
+        <div id="release"></div>
+
+        <p class="eyebrow" style="margin-top:18px">Appearance</p>
+        <div id="themectl"></div>
+        <p class="note" id="theme-note"></p>
+
+        <p class="eyebrow" style="margin-top:18px">Screen</p>
+        <div id="wakectl"></div>
+
+        <p class="eyebrow" style="margin-top:18px">Offline storage</p>
+        <div id="storagectl"></div>
+
+        <p class="eyebrow" style="margin-top:18px">Legend</p>
         <div id="legend"></div>
         <p class="eyebrow" style="margin-top:18px">Data</p>
         <div id="info"></div>

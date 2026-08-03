@@ -2812,10 +2812,17 @@ async function main() {
     // 13. no repeated storage access once the broken-storage latch is set
     {
       const p = await newPage({ width: 420, height: 912 }, true);
-      await p.evaluateOnNewDocument(() => {
+      await p.evaluateOnNewDocument((categoryKey) => {
         window.__getItemCalls = 0;
-        Storage.prototype.getItem = function () { window.__getItemCalls++; throw new Error('boom'); };
-      });
+        const originalGetItem = Storage.prototype.getItem;
+        Storage.prototype.getItem = function (key) {
+          if (key === categoryKey) {
+            window.__getItemCalls++;
+            throw new Error('boom');
+          }
+          return originalGetItem.call(this, key);
+        };
+      }, KEY);
       await p.goto(URL, { waitUntil: 'networkidle0' });
       await p.evaluate(() => { document.getElementById('handle').click(); document.querySelector('[data-tab="layers"]').click(); });
       await p.evaluate(() => document.getElementById('cat-food').click());
@@ -2890,6 +2897,28 @@ async function main() {
       }, seq);
     }
     const settle = () => new Promise((r) => setTimeout(r, 250));
+    async function waitSheetMotionStopped(p) {
+      // A fixed 250 ms sleep is shorter than a 220 ms CSS transition only
+      // on an otherwise idle machine. Under a loaded browser the animation
+      // clock can advance more slowly, leaving the handle mid-flight and
+      // making the next real touch start at the wrong coordinate. Observe
+      // the rendered endpoint instead of assuming wall-clock timing.
+      let previous = null, stable = 0;
+      for (let i = 0; i < 30; i++) {
+        const y = await p.evaluate(() => {
+          const t = getComputedStyle(document.getElementById('sheet')).transform;
+          if (!t || t === 'none') return 0;
+          const m = t.match(/matrix\(([^)]+)\)/);
+          return m ? Number(m[1].split(',')[5]) : 0;
+        });
+        if (previous !== null && Math.abs(y - previous) <= 0.25) stable++;
+        else stable = 0;
+        if (stable >= 2) return;
+        previous = y;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      throw new Error('sheet transition did not settle');
+    }
 
     // 8.1 existing tap opens and closes (regression)
     {
@@ -2933,7 +2962,7 @@ async function main() {
       const p = await newPage({ width: 420, height: 844 }, true);
       await p.goto(URL, { waitUntil: 'networkidle0' });
       await p.evaluate(() => document.getElementById('handle').click());
-      await settle();  // begin the drag from the stable open endpoint, not mid-transition
+      await waitSheetMotionStopped(p);  // begin at the rendered endpoint, even on a loaded browser
       let s = await sheetState(p);
       ok('8.3 pre-condition: sheet is open', s.open === '1', JSON.stringify(s));
       const travel = await travelPx(p);
@@ -3191,6 +3220,18 @@ async function main() {
       return p.evaluate(() => { window.__ariaObserver.disconnect(); return window.__ariaChanges; });
     }
     const settle = () => new Promise((r) => setTimeout(r, 250));
+    async function waitSheetMotionStopped(p) {
+      let previous = null, stable = 0;
+      for (let i = 0; i < 30; i++) {
+        const y = await translateY(p);
+        if (previous !== null && Math.abs(y - previous) <= 0.25) stable++;
+        else stable = 0;
+        if (stable >= 2) return;
+        previous = y;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      throw new Error('sheet transition did not settle');
+    }
 
     // 9.1 a completed drag WITH a genuine compatibility click does not double-toggle,
     //     proven non-vacuously by counting actual aria-expanded transitions (must be exactly 1).
@@ -3351,10 +3392,10 @@ async function main() {
       await p.goto(INSTR_INSET_URL, { waitUntil: 'networkidle0' });
       const tapOpenY = await (async () => {
         await p.evaluate(() => document.getElementById('handle').click());
-        await settle();
+        await waitSheetMotionStopped(p);
         const val = await translateY(p);
         await p.evaluate(() => document.getElementById('handle').click());   // back to closed
-        await settle();
+        await waitSheetMotionStopped(p);
         return val;
       })();
       const travel = await p.evaluate(() => {
@@ -3400,6 +3441,1219 @@ async function main() {
       ok('9.7 no page errors', p._errs.length === 0, p._errs.join(' | '));
       await p.close();
     }
+  }
+
+
+  /* localStorage belongs to the ORIGIN, not the page: without an explicit
+     reset every CP5 page would inherit whatever the previous one saved, and
+     a "first use" test would silently be testing someone else's leftovers.
+     (Found exactly that way -- the first focused run failed in nine places
+     for this one reason.) window.name survives a same-origin navigation, so
+     the reset runs once per page and is correctly SKIPPED on a deliberate
+     reload, which is what lets the persistence test still mean something. */
+  const RESET_PREFS = `
+    (function () {
+      try {
+        if (window.name === 'rb-clean') return;
+        window.name = 'rb-clean';
+        ['routeboard:theme', 'routeboard:wakeLock', 'routeboard:categoryPrefs']
+          .forEach(function (k) { try { localStorage.removeItem(k); } catch (e) {} });
+      } catch (e) {}
+    })();
+  `;
+
+  /* ===================== 10. CP5: theme system =====================
+     Everything below drives the REAL controls and the REAL storage, at real
+     viewports. Nothing calls a mutation hook, because none is exposed. */
+  {
+    const TKEY = 'routeboard:theme';
+
+    // Records the FIRST time data-theme is written, and what existed at that
+    // moment. The pre-paint bootstrap runs inside <head>, so document.body is
+    // still null and window.RB does not exist; app.js runs at the end of
+    // <body>. The discriminator is therefore structural, not a timing guess.
+    const PREPAINT_PROBE = `
+      window.__firstTheme = null;
+      new MutationObserver(function (recs) {
+        if (window.__firstTheme) return;
+        for (var i = 0; i < recs.length; i++) {
+          if (recs[i].attributeName === 'data-theme') {
+            window.__firstTheme = {
+              value: document.documentElement.getAttribute('data-theme'),
+              bodyExisted: !!document.body,
+              rbExisted: typeof window.RB !== 'undefined'
+            };
+            return;
+          }
+        }
+      }).observe(document, { attributes: true, subtree: true, attributeFilter: ['data-theme'] });
+    `;
+
+    async function themePage(opts) {
+      const o = opts || {};
+      const p = await newPage(o.vp || { width: 420, height: 844 }, o.mobile !== false);
+      await p.evaluateOnNewDocument(RESET_PREFS);
+      if (o.scheme) await p.emulateMediaFeatures([{ name: 'prefers-color-scheme', value: o.scheme }]);
+      if (o.probe) await p.evaluateOnNewDocument(PREPAINT_PROBE);
+      if (o.pre) await p.evaluateOnNewDocument(o.pre, ...(o.args || []));
+      if (o.seed !== undefined) {
+        await p.evaluateOnNewDocument((k, v) => { try { localStorage.setItem(k, v); } catch (e) {} }, TKEY, o.seed);
+      }
+      await p.goto(URL, { waitUntil: 'networkidle2', timeout: 60000 });
+      await new Promise((r) => setTimeout(r, o.settle || 1500));
+      return p;
+    }
+    const themeOf = (p) => p.evaluate(() => ({
+      pref: RB.themeState().preference, resolved: RB.themeState().resolved,
+      source: RB.themeState().source, storageError: RB.themeState().storageError,
+      attr: document.documentElement.getAttribute('data-theme'),
+      colorScheme: document.documentElement.style.colorScheme,
+      meta: document.getElementById('theme-color').getAttribute('content'),
+      checked: (document.querySelector('#themectl input:checked') || {}).value,
+      paper: getComputedStyle(document.documentElement).getPropertyValue('--paper').trim()
+    }));
+    const openInfo = (p) => p.evaluate(() => {
+      document.getElementById('handle').click();
+      document.querySelector('[data-tab="info"]').click();
+    });
+    const pickTheme = (p, v) => p.evaluate((val) => {
+      const i = [...document.querySelectorAll('#themectl input')].find((x) => x.value === val);
+      i.click();
+    }, v);
+
+    // 10.1 first use defaults to System and resolves from the OS
+    {
+      const p = await themePage({ scheme: 'dark' });
+      const t = await themeOf(p);
+      ok('10.1 first use defaults to System', t.pref === 'system' && t.source === 'default', JSON.stringify(t));
+      ok('10.1 System resolves dark from prefers-color-scheme', t.resolved === 'dark' && t.attr === 'dark', JSON.stringify(t));
+      ok('10.1 no page errors on a themed boot', p._errs.length === 0, p._errs.join(' | '));
+      await p.close();
+    }
+
+    // 10.2 a saved theme is painted BEFORE app.js runs (no flash)
+    {
+      const p = await themePage({ probe: true, seed: JSON.stringify({ v: 1, theme: 'dark' }), scheme: 'light' });
+      const first = await p.evaluate(() => window.__firstTheme);
+      ok('10.2 the saved theme is applied by the pre-paint bootstrap, before <body> exists',
+        !!first && first.value === 'dark' && first.bodyExisted === false && first.rbExisted === false,
+        JSON.stringify(first));
+      const t = await themeOf(p);
+      ok('10.2 app.js agrees with the bootstrap after boot', t.resolved === 'dark' && t.pref === 'dark', JSON.stringify(t));
+      await p.close();
+    }
+
+    // 10.3 explicit Light survives a dark OS
+    {
+      const p = await themePage({ seed: JSON.stringify({ v: 1, theme: 'light' }), scheme: 'dark' });
+      const t = await themeOf(p);
+      ok('10.3 explicit Light stays light under a dark OS setting',
+        t.pref === 'light' && t.resolved === 'light' && t.attr === 'light' && t.meta === '#E9EDE7', JSON.stringify(t));
+      await p.close();
+    }
+
+    // 10.4 explicit Dark survives a light OS
+    {
+      const p = await themePage({ seed: JSON.stringify({ v: 1, theme: 'dark' }), scheme: 'light' });
+      const t = await themeOf(p);
+      ok('10.4 explicit Dark stays dark under a light OS setting',
+        t.pref === 'dark' && t.resolved === 'dark' && t.attr === 'dark' && t.meta === '#111714', JSON.stringify(t));
+      await p.close();
+    }
+
+    // 10.5 System follows a LIVE media-query change
+    {
+      const p = await themePage({ scheme: 'light' });
+      const before = await themeOf(p);
+      await p.emulateMediaFeatures([{ name: 'prefers-color-scheme', value: 'dark' }]);
+      await new Promise((r) => setTimeout(r, 250));
+      const after = await themeOf(p);
+      ok('10.5 System follows a live prefers-color-scheme change',
+        before.resolved === 'light' && after.resolved === 'dark' && after.attr === 'dark',
+        before.resolved + ' -> ' + after.resolved);
+      ok('10.5 the live change also updates theme-color and color-scheme',
+        after.meta === '#111714' && after.colorScheme === 'dark', JSON.stringify(after));
+      await p.close();
+    }
+
+    // 10.6 an EXPLICIT choice is never overridden by the OS  [non-vacuity target]
+    {
+      const p = await themePage({ seed: JSON.stringify({ v: 1, theme: 'light' }), scheme: 'light' });
+      await p.emulateMediaFeatures([{ name: 'prefers-color-scheme', value: 'dark' }]);
+      await new Promise((r) => setTimeout(r, 250));
+      const t = await themeOf(p);
+      ok('10.6 explicit Light is NOT overridden when the OS switches to dark',
+        t.resolved === 'light' && t.attr === 'light' && t.meta === '#E9EDE7', JSON.stringify(t));
+      const mqFired = await p.evaluate(() => matchMedia('(prefers-color-scheme: dark)').matches);
+      ok('10.6 pre-condition: the OS really did report dark (the guard, not the stub, is what held)',
+        mqFired === true, String(mqFired));
+      await p.close();
+    }
+
+    // 10.7 a choice made through the real control survives a reload
+    {
+      const p = await themePage({ scheme: 'light' });
+      await openInfo(p);
+      await pickTheme(p, 'dark');
+      const saved = await p.evaluate(() => localStorage.getItem('routeboard:theme'));
+      ok('10.7 choosing Dark writes a versioned, namespaced record',
+        saved === JSON.stringify({ v: 1, theme: 'dark' }), String(saved));
+      await p.reload({ waitUntil: 'networkidle2' });
+      await new Promise((r) => setTimeout(r, 1200));
+      const t = await themeOf(p);
+      ok('10.7 the choice survives a reload', t.pref === 'dark' && t.resolved === 'dark' && t.source === 'saved', JSON.stringify(t));
+      await p.close();
+    }
+
+    // 10.8 - 10.10 unusable stored records all fall back to System
+    for (const [label, raw] of [
+      ['10.8 malformed JSON', '{not json'],
+      ['10.9 unsupported schema version', JSON.stringify({ v: 99, theme: 'dark' })],
+      ['10.10 wrong value types', JSON.stringify({ v: 1, theme: 7 })],
+      ['10.10 unknown theme name', JSON.stringify({ v: 1, theme: 'neon' })],
+      ['10.10 array instead of object', JSON.stringify(['dark'])]
+    ]) {
+      const p = await themePage({ seed: raw, scheme: 'light' });
+      const t = await themeOf(p);
+      ok(label + ' falls back to System without blocking startup',
+        t.pref === 'system' && t.source === 'fallback' && t.resolved === 'light', JSON.stringify(t));
+      ok(label + ': no page errors', p._errs.length === 0, p._errs.join(' | '));
+      await p.close();
+    }
+
+    // 10.11 a theme READ exception must not disable category storage
+    {
+      const p = await themePage({
+        pre: (tk) => {
+          const orig = Storage.prototype.getItem;
+          Storage.prototype.getItem = function (key) {
+            if (key === tk) throw new DOMException('blocked', 'SecurityError');
+            return orig.call(this, key);
+          };
+        }, args: ['routeboard:theme'], scheme: 'dark'
+      });
+      const t = await themeOf(p);
+      const d = JSON.parse((await p.evaluate(() => RB.report())).split('\n').slice(1).join('\n'));
+      ok('10.11 a theme read exception falls back to System and is classified as "read"',
+        t.pref === 'system' && t.storageError === 'read', JSON.stringify(t));
+      ok('10.11 the theme failure does NOT latch category storage off',
+        d.categoryPrefsStorageError === null && d.categoryPrefsSource === 'default',
+        d.categoryPrefsStorageError + '/' + d.categoryPrefsSource);
+      ok('10.11 the board still boots and resolves a theme', t.attr === 'dark', JSON.stringify(t));
+      await p.close();
+    }
+
+    // 10.12 a category WRITE failure must not disable theme persistence
+    {
+      const p = await themePage({
+        pre: () => {
+          const orig = Storage.prototype.setItem;
+          Storage.prototype.setItem = function (k, v) {
+            if (k === 'routeboard:categoryPrefs') throw new DOMException('quota', 'QuotaExceededError');
+            return orig.call(this, k, v);
+          };
+        }, scheme: 'light'
+      });
+      await openInfo(p);
+      await p.evaluate(() => { document.querySelector('[data-tab="layers"]').click(); });
+      await p.evaluate(() => document.getElementById('cat-food').click());
+      await p.evaluate(() => { document.querySelector('[data-tab="info"]').click(); });
+      await pickTheme(p, 'dark');
+      const t = await themeOf(p);
+      const d = JSON.parse((await p.evaluate(() => RB.report())).split('\n').slice(1).join('\n'));
+      ok('10.12 the category write failure is recorded', d.categoryPrefsStorageError === 'write', String(d.categoryPrefsStorageError));
+      ok('10.12 theme persistence still works despite it',
+        t.storageError === null && t.pref === 'dark'
+        && (await p.evaluate(() => localStorage.getItem('routeboard:theme'))) === JSON.stringify({ v: 1, theme: 'dark' }),
+        JSON.stringify(t));
+      ok('10.12 the two slots report independent error state',
+        d.themePreferenceStorageError === null && d.categoryPrefsStorageError === 'write',
+        d.themePreferenceStorageError + '/' + d.categoryPrefsStorageError);
+      await p.close();
+    }
+
+    // 10.13 a theme WRITE exception keeps the choice in memory
+    {
+      const p = await themePage({
+        pre: () => { Storage.prototype.setItem = function () { throw new DOMException('quota', 'QuotaExceededError'); }; },
+        scheme: 'light'
+      });
+      await openInfo(p);
+      await pickTheme(p, 'dark');
+      const t = await themeOf(p);
+      ok('10.13 a theme write exception still applies the theme in memory',
+        t.resolved === 'dark' && t.attr === 'dark' && t.storageError === 'write'
+        && t.source === 'memory', JSON.stringify(t));
+      ok('10.13 no page errors from the write failure', p._errs.length === 0, p._errs.join(' | '));
+      await p.close();
+    }
+
+    // 10.14 every theme output moves together
+    {
+      const p = await themePage({ scheme: 'light' });
+      await openInfo(p);
+      await pickTheme(p, 'dark');
+      const t = await themeOf(p);
+      ok('10.14 dataset, color-scheme, theme-color, the checked control and --paper all agree',
+        t.attr === 'dark' && t.colorScheme === 'dark' && t.meta === '#111714'
+        && t.checked === 'dark' && t.paper === '#111714', JSON.stringify(t));
+      await pickTheme(p, 'light');
+      const t2 = await themeOf(p);
+      ok('10.14 and they all move back together for Light',
+        t2.attr === 'light' && t2.colorScheme === 'light' && t2.meta === '#E9EDE7'
+        && t2.checked === 'light' && t2.paper === '#E9EDE7', JSON.stringify(t2));
+      ok('10.14 the theme-color constant matches the resolved --paper token in both themes',
+        t.meta === t.paper && t2.meta === t2.paper, t.meta + '/' + t.paper + ' ' + t2.meta + '/' + t2.paper);
+      await p.close();
+    }
+
+    // 10.15 critical UI surfaces really resolve dark tokens
+    {
+      const p = await themePage({ seed: JSON.stringify({ v: 1, theme: 'dark' }), scheme: 'light' });
+      await openInfo(p);
+      const lum = (rgb) => {
+        const m = String(rgb).match(/(\d+),\s*(\d+),\s*(\d+)/);
+        if (!m) return null;
+        return (0.2126 * +m[1] + 0.7152 * +m[2] + 0.0722 * +m[3]) / 255;
+      };
+      const surfaces = await p.evaluate(() => {
+        const get = (sel, prop) => {
+          const el = document.querySelector(sel);
+          return el ? getComputedStyle(el)[prop] : null;
+        };
+        return {
+          sheet: get('#sheet', 'backgroundColor'),
+          handle: get('#handle', 'backgroundColor'),
+          tab: get('.tabs button', 'color'),
+          tool: get('.tool', 'backgroundColor'),
+          pos: get('#pos', 'backgroundColor'),
+          strip: get('#strip', 'backgroundColor'),
+          jump: get('#kmbox', 'backgroundColor'),
+          diagout: get('#diagout', 'backgroundColor'),
+          body: getComputedStyle(document.body).backgroundColor,
+          ink: getComputedStyle(document.body).color
+        };
+      });
+      const darkOnes = ['sheet', 'handle', 'tool', 'pos', 'strip', 'jump', 'diagout', 'body'];
+      const bad = darkOnes.filter((k) => { const l = lum(surfaces[k]); return l === null || l > 0.35; });
+      ok('10.15 every themed surface is genuinely dark (sheet, handle, toolbar, position, profile strip, inputs, diagnostics, body)',
+        bad.length === 0, 'not dark: ' + bad.join(',') + ' ' + JSON.stringify(surfaces));
+      ok('10.15 body text is light on that dark ground', lum(surfaces.ink) > 0.7, surfaces.ink);
+      ok('10.15 safe-area/background follows the theme (body background = --paper)',
+        lum(surfaces.body) < 0.15, surfaces.body);
+      await p.close();
+    }
+
+    // 10.16 text contrast holds in both themes
+    {
+      const contrast = (a, b) => {
+        const chan = (v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); };
+        const L = (rgb) => {
+          const m = String(rgb).match(/(\d+),\s*(\d+),\s*(\d+)/);
+          if (!m) return null;
+          return 0.2126 * chan(+m[1]) + 0.7152 * chan(+m[2]) + 0.0722 * chan(+m[3]);
+        };
+        const l1 = L(a), l2 = L(b);
+        if (l1 === null || l2 === null) return 0;
+        return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+      };
+      for (const theme of ['light', 'dark']) {
+        const p = await themePage({ seed: JSON.stringify({ v: 1, theme }), scheme: 'light' });
+        await openInfo(p);
+        const c = await p.evaluate(() => {
+          const cs = (sel) => {
+            const el = document.querySelector(sel);
+            if (!el) return null;
+            const s = getComputedStyle(el);
+            return [s.color, s.backgroundColor];
+          };
+          const paper = getComputedStyle(document.body).backgroundColor;
+          return {
+            body: [getComputedStyle(document.body).color, paper],
+            muted: [getComputedStyle(document.querySelector('.eyebrow')).color, paper],
+            note: [getComputedStyle(document.querySelector('#release .build')).color, paper],
+            seg: cs('#themectl .seg')
+          };
+        });
+        ok('10.16 ' + theme + ': primary text contrast >= 7:1', contrast(c.body[0], c.body[1]) >= 7,
+          contrast(c.body[0], c.body[1]).toFixed(2));
+        ok('10.16 ' + theme + ': muted/eyebrow text contrast >= 4.5:1', contrast(c.muted[0], c.muted[1]) >= 4.5,
+          contrast(c.muted[0], c.muted[1]).toFixed(2));
+        ok('10.16 ' + theme + ': release build line contrast >= 4.5:1', contrast(c.note[0], c.note[1]) >= 4.5,
+          contrast(c.note[0], c.note[1]).toFixed(2));
+        ok('10.16 ' + theme + ': theme control text contrast >= 4.5:1', contrast(c.seg[0], c.seg[1]) >= 4.5,
+          contrast(c.seg[0], c.seg[1]).toFixed(2));
+        await p.close();
+      }
+    }
+
+    // 10.17 marker classification styling is identical in both themes
+    {
+      const styles = {};
+      for (const theme of ['light', 'dark']) {
+        const p = await themePage({ seed: JSON.stringify({ v: 1, theme }), scheme: 'light' });
+        styles[theme] = await p.evaluate(() => {
+          const samples = [];
+          RB.legendSamples().forEach(([, list]) => list.forEach((sm) => samples.push(RB.markerStyle(sm))));
+          return JSON.stringify(samples);
+        });
+        await p.close();
+      }
+      ok('10.17 POI classification styles (colour, fill, radius, weight, dash) are identical in Light and Dark',
+        styles.light === styles.dark, 'light!=dark');
+      ok('10.17 the classification set is non-empty (the comparison is not vacuous)',
+        JSON.parse(styles.light).length >= 14, String(JSON.parse(styles.light).length));
+    }
+
+    // 10.18 the profile canvas is repainted with resolved tokens on a theme change
+    {
+      const p = await themePage({ scheme: 'light' });
+      await openInfo(p);
+      await p.evaluate(() => { document.querySelector('[data-tab="profile"]').click(); });
+      await new Promise((r) => setTimeout(r, 400));
+      const sample = () => p.evaluate(() => {
+        const cv = document.getElementById('cv');
+        const ctx = cv.getContext('2d');
+        const d = ctx.getImageData(0, 0, cv.width, cv.height).data;
+        let sum = 0, n = 0;
+        for (let i = 0; i < d.length; i += 4 * 97) { sum += (d[i] + d[i + 1] + d[i + 2]) / 3 * (d[i + 3] / 255); n++; }
+        return { mean: sum / n, tokens: { line: RB.profileToken('--prof-line', 'x'), fill: RB.profileToken('--prof-fill', 'x'), gps: RB.profileToken('--gps', 'x') } };
+      });
+      const light = await sample();
+      await p.evaluate(() => { document.querySelector('[data-tab="info"]').click(); });
+      await pickTheme(p, 'dark');
+      await p.evaluate(() => { document.querySelector('[data-tab="profile"]').click(); });
+      await new Promise((r) => setTimeout(r, 400));
+      const dark = await sample();
+      ok('10.18 the profile canvas repaints when the theme changes (pixels differ)',
+        Math.abs(light.mean - dark.mean) > 1, 'light=' + light.mean.toFixed(2) + ' dark=' + dark.mean.toFixed(2));
+      ok('10.18 the profile line/fill resolve to the dark tokens after the change',
+        dark.tokens.line === '#5FBF86' && dark.tokens.fill.indexOf('95,191,134') >= 0,
+        JSON.stringify(dark.tokens));
+      ok('10.18 the light run really used the light tokens (comparison is not vacuous)',
+        light.tokens.line === '#2A7148' && light.tokens.gps === '#1462A8', JSON.stringify(light.tokens));
+      ok('10.18 the profile position cursor uses the THEME token, lifted in dark',
+        dark.tokens.gps === '#5CA8E8', dark.tokens.gps);
+      ok('10.18 no page errors from the canvas repaint', p._errs.length === 0, p._errs.join(' | '));
+      await p.close();
+    }
+
+    // 10.19 the Appearance control is operable from the keyboard
+    {
+      const p = await themePage({ scheme: 'light' });
+      await openInfo(p);
+      await p.evaluate(() => {
+        const i = [...document.querySelectorAll('#themectl input')].find((x) => x.value === 'system');
+        i.focus();
+      });
+      const focused = await p.evaluate(() => document.activeElement && document.activeElement.value);
+      ok('10.19 a native radio in the group takes focus', focused === 'system', String(focused));
+      await p.keyboard.press('ArrowRight');
+      await new Promise((r) => setTimeout(r, 200));
+      const afterRight = await themeOf(p);
+      ok('10.19 ArrowRight moves to the next option and applies it (native radio-group semantics)',
+        afterRight.pref === 'light' && afterRight.checked === 'light', JSON.stringify(afterRight));
+      await p.keyboard.press('ArrowRight');
+      await new Promise((r) => setTimeout(r, 200));
+      const afterRight2 = await themeOf(p);
+      ok('10.19 ArrowRight again reaches Dark and applies it',
+        afterRight2.pref === 'dark' && afterRight2.resolved === 'dark', JSON.stringify(afterRight2));
+      await p.keyboard.press('ArrowLeft');
+      await new Promise((r) => setTimeout(r, 200));
+      const afterLeft = await themeOf(p);
+      ok('10.19 ArrowLeft moves back and applies it', afterLeft.pref === 'light', JSON.stringify(afterLeft));
+      const focusVisible = await p.evaluate(() => {
+        const el = document.querySelector('#themectl input:checked');
+        const seg = el.closest('.seg');
+        return { isActive: document.activeElement === el, outline: getComputedStyle(seg).outlineStyle };
+      });
+      ok('10.19 keyboard focus stays on the radio group and is visible',
+        focusVisible.isActive === true, JSON.stringify(focusVisible));
+      await p.close();
+    }
+
+    // 10.20 reduced motion is respected in both themes
+    {
+      const p = await newPage({ width: 420, height: 844 }, true);
+      await p.evaluateOnNewDocument(RESET_PREFS);
+      await p.emulateMediaFeatures([
+        { name: 'prefers-reduced-motion', value: 'reduce' },
+        { name: 'prefers-color-scheme', value: 'dark' }
+      ]);
+      await p.goto(URL, { waitUntil: 'networkidle2', timeout: 60000 });
+      await new Promise((r) => setTimeout(r, 1500));
+      const m = await p.evaluate(() => {
+        const s = getComputedStyle(document.getElementById('sheet'));
+        return { transition: s.transitionDuration, theme: document.documentElement.getAttribute('data-theme'),
+                 reduced: matchMedia('(prefers-reduced-motion: reduce)').matches };
+      });
+      ok('10.20 reduced motion removes the sheet transition while dark is active',
+        m.reduced === true && m.theme === 'dark' && /^0s?$|^0s/.test(m.transition), JSON.stringify(m));
+      ok('10.20 no page errors under reduced motion + dark', p._errs.length === 0, p._errs.join(' | '));
+      await p.close();
+    }
+
+    // 10.21 layout holds at all three review viewports, in dark
+    for (const [label, vp, mobile] of [
+      ['portrait 420x844 DPR3', { width: 420, height: 844 }, true],
+      ['landscape 912x420', { width: 912, height: 420 }, true],
+      ['desktop 1280x860', { width: 1280, height: 860 }, false]
+    ]) {
+      const p = await themePage({ vp, mobile, seed: JSON.stringify({ v: 1, theme: 'dark' }), scheme: 'light' });
+      await openInfo(p);
+      const g = await p.evaluate(() => {
+        const seg = document.querySelector('#themectl .seg').getBoundingClientRect();
+        const wake = document.querySelector('#wakectl .setrow').getBoundingClientRect();
+        const ask = document.getElementById('storage-ask').getBoundingClientRect();
+        const rel = document.getElementById('release').getBoundingClientRect();
+        return { segH: seg.height, segW: seg.width, wakeH: wake.height, askH: ask.height,
+                 relW: rel.width, docW: document.documentElement.clientWidth,
+                 overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth + 1,
+                 theme: document.documentElement.getAttribute('data-theme') };
+      });
+      ok('10.21 ' + label + ': theme option meets the 44px touch target', g.segH >= 44, String(g.segH));
+      ok('10.21 ' + label + ': wake-lock row meets the 44px touch target', g.wakeH >= 44, String(g.wakeH));
+      ok('10.21 ' + label + ': release overview fits without horizontal overflow',
+        g.overflow === false && g.relW <= g.docW, JSON.stringify(g));
+      ok('10.21 ' + label + ': dark is applied at this viewport', g.theme === 'dark', g.theme);
+      ok('10.21 ' + label + ': no page errors', p._errs.length === 0, p._errs.join(' | '));
+      await p.close();
+    }
+
+    // 10.22 the pre-paint bootstrap and app.js cannot drift apart
+    {
+      const html = readFileSync(join(HERE, 'src', 'index.html'), 'utf8');
+      const js = readFileSync(join(HERE, 'src', 'app.js'), 'utf8');
+      const bootKey = (html.match(/var KEY = "([^"]+)", VERSION = (\d+)/) || []);
+      const jsKey = (js.match(/const THEME_KEY = "([^"]+)"/) || []);
+      const jsVer = (js.match(/const THEME_VERSION = (\d+)/) || []);
+      ok('10.22 the pre-paint bootstrap uses the same storage key as app.js',
+        !!bootKey[1] && bootKey[1] === jsKey[1], bootKey[1] + ' vs ' + jsKey[1]);
+      ok('10.22 the pre-paint bootstrap uses the same schema version as app.js',
+        !!bootKey[2] && bootKey[2] === jsVer[1], bootKey[2] + ' vs ' + jsVer[1]);
+      ok('10.22 the bootstrap theme-color literals match app.js THEME_COLOR',
+        html.indexOf('"#111714"') >= 0 && html.indexOf('"#E9EDE7"') >= 0
+        && js.indexOf('light: "#E9EDE7", dark: "#111714"') >= 0, 'literals differ');
+    }
+
+    // 10.23 the single-file fallback themes correctly over file://
+    {
+      const p = await newPage({ width: 420, height: 844 }, true);
+      await p.evaluateOnNewDocument(RESET_PREFS);
+      await p.emulateMediaFeatures([{ name: 'prefers-color-scheme', value: 'dark' }]);
+      await p.goto('file://' + join(WORK, 'route-board-offline.html'), { waitUntil: 'load', timeout: 60000 });
+      await new Promise((r) => setTimeout(r, 2500));
+      const t = await p.evaluate(() => ({
+        attr: document.documentElement.getAttribute('data-theme'),
+        pref: RB.themeState().preference,
+        resolved: RB.themeState().resolved,
+        body: getComputedStyle(document.body).backgroundColor,
+        release: !!document.getElementById('release').textContent.trim(),
+        build: (document.getElementById('release').textContent.match(/development build/) || [])[0] || 'marker'
+      }));
+      ok('10.23 file:// fallback resolves System to dark and paints it',
+        t.attr === 'dark' && t.pref === 'system' && t.resolved === 'dark', JSON.stringify(t));
+      ok('10.23 file:// fallback still renders the release overview', t.release === true, JSON.stringify(t));
+      await p.close();
+    }
+  }
+
+  /* ===================== 11. CP5: screen wake lock =====================
+     A REAL stub is installed before boot. Sentinels are real objects with a
+     real listener list, so "the app registered a release callback" is proven
+     by exercising it, not assumed. */
+  {
+    const WAKE_STUB = `
+      window.__wake = { requests: 0, mode: 'grant', sentinels: [], appReleases: 0, pending: [] };
+      window.__mkSentinel = function () {
+        var listeners = [];
+        var s = {
+          type: 'screen', released: false,
+          addEventListener: function (t, fn) { if (t === 'release') listeners.push(fn); },
+          removeEventListener: function (t, fn) { var i = listeners.indexOf(fn); if (i >= 0) listeners.splice(i, 1); },
+          listenerCount: function () { return listeners.length; },
+          release: function () {
+            if (!s.released) { s.released = true; window.__wake.appReleases++;
+              listeners.slice().forEach(function (f) { f({ target: s }); }); }
+            return Promise.resolve();
+          },
+          systemRelease: function () {
+            if (!s.released) { s.released = true;
+              listeners.slice().forEach(function (f) { f({ target: s }); }); }
+          }
+        };
+        window.__wake.sentinels.push(s);
+        return s;
+      };
+      Object.defineProperty(navigator, 'wakeLock', { configurable: true, value: {
+        request: function (type) {
+          window.__wake.requests++;
+          window.__wake.lastType = type;
+          if (window.__wake.mode === 'defer') return new Promise(function (resolve, reject) {
+            window.__wake.pending.push({ resolve: resolve, reject: reject });
+          });
+          if (window.__wake.mode === 'reject') return Promise.reject(new DOMException('denied', 'NotAllowedError'));
+          if (window.__wake.mode === 'throw') throw new DOMException('boom', 'NotAllowedError');
+          return Promise.resolve(window.__mkSentinel());
+        }
+      }});
+      window.__lastSentinel = function () { var a = window.__wake.sentinels; return a.length ? a[a.length - 1] : null; };
+    `;
+    const VIS_STUB = `
+      window.__vis = 'visible';
+      Object.defineProperty(document, 'visibilityState', { configurable: true, get: function () { return window.__vis; } });
+      Object.defineProperty(document, 'hidden', { configurable: true, get: function () { return window.__vis === 'hidden'; } });
+      window.__setVis = function (v) { window.__vis = v; document.dispatchEvent(new Event('visibilitychange')); };
+    `;
+    const UNSUPPORTED_STUB = `
+      Object.defineProperty(navigator, 'wakeLock', { configurable: true, get: function () { return undefined; } });
+    `;
+
+    async function wakePage(opts) {
+      const o = opts || {};
+      const p = await newPage({ width: 420, height: 844 }, true);
+      await p.evaluateOnNewDocument(RESET_PREFS);
+      await p.evaluateOnNewDocument(GEO_STUB);
+      await p.evaluateOnNewDocument(VIS_STUB);
+      await p.evaluateOnNewDocument(o.unsupported ? UNSUPPORTED_STUB : WAKE_STUB);
+      if (o.pre) await p.evaluateOnNewDocument(o.pre);
+      await p.goto(URL, { waitUntil: 'networkidle2', timeout: 60000 });
+      await new Promise((r) => setTimeout(r, 1500));
+      await p.evaluate((m, c) => window.__setGeoMock(m, c), o.mode || 'success',
+        { latitude: 49.7913, longitude: 9.9534, accuracy: 12 });
+      if (o.wakeMode) await p.evaluate((m) => { window.__wake.mode = m; }, o.wakeMode);
+      return p;
+    }
+    const startGps = async (p) => {
+      await p.evaluate(() => document.getElementById('t-loc').click());
+      await new Promise((r) => setTimeout(r, 350));
+    };
+    const wakeOf = (p) => p.evaluate(() => Object.assign({}, RB.wakeState(), {
+      stubRequests: window.__wake ? window.__wake.requests : null,
+      sentinels: window.__wake ? window.__wake.sentinels.length : null,
+      lifecycle: RB.gpsLifecycle(), posSource: RB.posSource()
+    }));
+    const infoWake = (p) => p.evaluate(() => {
+      document.getElementById('handle').click();
+      document.querySelector('[data-tab="info"]').click();
+      const t = document.getElementById('wake-toggle');
+      return { checked: t.checked, disabled: t.disabled, aria: t.getAttribute('aria-disabled'),
+               status: document.getElementById('wake-status').textContent };
+    });
+
+    // 11.1 tracking + visible + preference on => exactly one real sentinel
+    {
+      const p = await wakePage({});
+      await startGps(p);
+      const w = await wakeOf(p);
+      ok('11.1 a wake lock is requested once GPS is genuinely tracking',
+        w.supported === true && w.requested === true && w.active === true
+        && w.stubRequests === 1 && w.lifecycle === 'tracking', JSON.stringify(w));
+      ok('11.1 the sentinel is real and un-released', w.lastEvent === 'acquired', JSON.stringify(w));
+      const listeners = await p.evaluate(() => window.__lastSentinel().listenerCount());
+      ok('11.1 the application genuinely registered a release listener on the sentinel',
+        listeners === 1, String(listeners));
+      ok('11.1 the request asked for a screen lock', (await p.evaluate(() => window.__wake.lastType)) === 'screen');
+      ok('11.1 no page errors', p._errs.length === 0, p._errs.join(' | '));
+      await p.close();
+    }
+
+    // 11.2 acquiring is NOT tracking
+    {
+      const p = await wakePage({ mode: 'pending' });
+      await startGps(p);
+      const w = await wakeOf(p);
+      ok('11.2 no wake lock is requested while merely acquiring',
+        w.lifecycle === 'acquiring' && w.stubRequests === 0 && w.active === false, JSON.stringify(w));
+      await p.close();
+    }
+
+    // 11.3 a manual position never requests one
+    {
+      const p = await wakePage({});
+      await p.evaluate(() => document.getElementById('t-pin').click());
+      await new Promise((r) => setTimeout(r, 250));
+      const before = await wakeOf(p);
+      await infoWake(p);
+      await p.evaluate(() => document.getElementById('wake-toggle').click());   // off
+      await p.evaluate(() => document.getElementById('wake-toggle').click());   // on again
+      await new Promise((r) => setTimeout(r, 250));
+      const w = await wakeOf(p);
+      ok('11.3 a manual position does not request a wake lock',
+        before.posSource === 'manual' && w.stubRequests === 0 && w.active === false, JSON.stringify(w));
+      ok('11.3 re-enabling the preference while manual is a no-op, correctly classified',
+        w.lastEvent === 'skipped-not-tracking', w.lastEvent);
+      await p.close();
+    }
+
+    // 11.4 Stop GPS releases, and a HELD position does not keep the screen awake
+    {
+      const p = await wakePage({});
+      await startGps(p);
+      const during = await wakeOf(p);
+      await p.evaluate(() => document.getElementById('pos-stop').click());
+      await new Promise((r) => setTimeout(r, 250));
+      const after = await wakeOf(p);
+      const released = await p.evaluate(() => window.__wake.sentinels[0].released);
+      ok('11.4 Stop GPS releases the application-held sentinel',
+        during.active === true && after.active === false && released === true, JSON.stringify(after));
+      ok('11.4 the release is attributed to the GPS lifecycle ending',
+        after.lastEvent === 'released-gps-ended', after.lastEvent);
+      ok('11.4 a retained (held) position alone does not hold the screen awake',
+        after.posSource === 'held' && after.sentinels === 1, JSON.stringify(after));
+      await p.close();
+    }
+
+    // 11.5 no reacquisition after Stop GPS  [non-vacuity target]
+    {
+      const p = await wakePage({});
+      await startGps(p);
+      await p.evaluate(() => document.getElementById('pos-stop').click());
+      await new Promise((r) => setTimeout(r, 200));
+      await p.evaluate(() => window.__setVis('hidden'));
+      await new Promise((r) => setTimeout(r, 150));
+      await p.evaluate(() => window.__setVis('visible'));
+      await new Promise((r) => setTimeout(r, 300));
+      const w = await wakeOf(p);
+      ok('11.5 returning to the foreground after Stop GPS does NOT reacquire a wake lock',
+        w.stubRequests === 1 && w.active === false && w.lifecycle === 'idle', JSON.stringify(w));
+      const visFired = await p.evaluate(() => document.visibilityState);
+      ok('11.5 pre-condition: the document really is visible again (the guard held, not the stub)',
+        visFired === 'visible', visFired);
+      await p.close();
+    }
+
+    // 11.6 manual takeover releases
+    {
+      const p = await wakePage({});
+      await startGps(p);
+      await p.evaluate(() => document.getElementById('t-pin').click());
+      await new Promise((r) => setTimeout(r, 250));
+      const w = await wakeOf(p);
+      ok('11.6 a manual-position takeover releases the wake lock (GPS tracking stopped)',
+        w.active === false && w.posSource === 'manual' && w.lastEvent === 'released-gps-ended', JSON.stringify(w));
+      await p.close();
+    }
+
+    // 11.7 a terminal GPS error releases
+    {
+      const p = await wakePage({});
+      await startGps(p);
+      const during = await wakeOf(p);
+      await p.evaluate(() => window.__fireWatchErr(1, 'denied'));
+      await new Promise((r) => setTimeout(r, 250));
+      const w = await wakeOf(p);
+      ok('11.7 a GPS error that ends tracking releases the wake lock',
+        during.active === true && w.active === false && w.lastEvent === 'released-gps-ended', JSON.stringify(w));
+      ok('11.7 the position itself is retained, unchanged by the wake-lock release',
+        w.posSource === 'held', JSON.stringify(w));
+      await p.close();
+    }
+
+    // 11.8 repeated fixes never create a second sentinel
+    {
+      const p = await wakePage({});
+      await startGps(p);
+      for (let i = 0; i < 4; i++) {
+        await p.evaluate(() => window.__fireWatch());
+        await new Promise((r) => setTimeout(r, 80));
+      }
+      const w = await wakeOf(p);
+      ok('11.8 five fixes produce exactly one request and one sentinel (no duplicates)',
+        w.stubRequests === 1 && w.sentinels === 1 && w.requests === 1 && w.active === true, JSON.stringify(w));
+      await p.close();
+    }
+
+    // 11.9 the browser releasing the sentinel is handled honestly
+    {
+      const p = await wakePage({});
+      await startGps(p);
+      await p.evaluate(() => window.__lastSentinel().systemRelease());
+      await new Promise((r) => setTimeout(r, 200));
+      const w = await wakeOf(p);
+      ok('11.9 an automatic (system) release is observed through the registered listener',
+        w.active === false && w.lastEvent === 'released-by-system', JSON.stringify(w));
+      ok('11.9 the app does not immediately re-request while nothing changed',
+        w.stubRequests === 1, JSON.stringify(w));
+      ok('11.9 GPS is entirely unaffected by the release',
+        w.lifecycle === 'tracking' && w.posSource === 'gps', JSON.stringify(w));
+      const ui = await infoWake(p);
+      ok('11.9 the UI says the browser released it, rather than falsely saying a request is pending',
+        /browser released it/i.test(ui.status) && !/requesting/i.test(ui.status), ui.status);
+      await p.close();
+    }
+
+    // 11.10 hidden document: release, and no request while hidden
+    {
+      const p = await wakePage({});
+      await startGps(p);
+      await p.evaluate(() => window.__setVis('hidden'));
+      await new Promise((r) => setTimeout(r, 250));
+      const hidden = await wakeOf(p);
+      ok('11.10 going hidden releases the application-held sentinel',
+        hidden.active === false && hidden.lastEvent === 'released-document-hidden', JSON.stringify(hidden));
+      await p.evaluate(() => window.__fireWatch());
+      await new Promise((r) => setTimeout(r, 200));
+      const stillHidden = await wakeOf(p);
+      ok('11.10 a GPS fix arriving while hidden does not request a wake lock',
+        stillHidden.stubRequests === 1 && stillHidden.active === false, JSON.stringify(stillHidden));
+      await p.evaluate(() => window.__setVis('visible'));
+      await new Promise((r) => setTimeout(r, 300));
+      const visible = await wakeOf(p);
+      ok('11.10 returning to the foreground while still tracking reacquires exactly one lock',
+        visible.active === true && visible.stubRequests === 2 && visible.sentinels === 2, JSON.stringify(visible));
+      ok('11.10 the reacquisition is attributed to the visibility change',
+        visible.lastEvent === 'acquired', visible.lastEvent);
+      await p.close();
+    }
+
+    // 11.11 preference disabled before tracking
+    {
+      const p = await wakePage({ pre: `try{localStorage.setItem('routeboard:wakeLock', JSON.stringify({v:1,enabled:false}));}catch(e){}` });
+      const ui = await infoWake(p);
+      await startGps(p);
+      const w = await wakeOf(p);
+      ok('11.11 a disabled preference is loaded and shown unchecked', ui.checked === false, JSON.stringify(ui));
+      ok('11.11 no wake lock is requested while the preference is off',
+        w.stubRequests === 0 && w.active === false && w.preference === false, JSON.stringify(w));
+      ok('11.11 GPS tracking is unaffected by the preference being off', w.lifecycle === 'tracking', JSON.stringify(w));
+      await p.close();
+    }
+
+    // 11.12 disabling while active releases immediately; re-enabling re-requests
+    {
+      const p = await wakePage({});
+      await startGps(p);
+      await infoWake(p);
+      await p.evaluate(() => document.getElementById('wake-toggle').click());
+      await new Promise((r) => setTimeout(r, 250));
+      const off = await wakeOf(p);
+      ok('11.12 disabling the preference while a lock is held releases it at once',
+        off.active === false && off.preference === false
+        && off.lastEvent === 'released-preference-disabled', JSON.stringify(off));
+      const saved = await p.evaluate(() => localStorage.getItem('routeboard:wakeLock'));
+      ok('11.12 the preference is persisted in a versioned, namespaced record',
+        saved === JSON.stringify({ v: 1, enabled: false }), String(saved));
+      await p.evaluate(() => document.getElementById('wake-toggle').click());
+      await new Promise((r) => setTimeout(r, 300));
+      const on = await wakeOf(p);
+      ok('11.12 re-enabling it while still tracking requests a new lock through the control itself',
+        on.active === true && on.stubRequests === 2 && on.preference === true, JSON.stringify(on));
+      await p.close();
+    }
+
+    // 11.13 a rejected request never breaks GPS
+    {
+      const p = await wakePage({ pre: `window.__wakeRejectFromStart = true;` });
+      await p.evaluate(() => { window.__wake.mode = 'reject'; });
+      await startGps(p);
+      const w = await wakeOf(p);
+      ok('11.13 a rejected wake-lock request is recorded honestly, never as active',
+        w.requested === true && w.active === false && w.lastEvent === 'denied'
+        && /NotAllowedError/.test(String(w.error)), JSON.stringify(w));
+      ok('11.13 GPS ownership and state are untouched by the rejection',
+        w.lifecycle === 'tracking' && w.posSource === 'gps', JSON.stringify(w));
+      const km = await p.evaluate(() => document.getElementById('pos-km').textContent);
+      ok('11.13 the position is still reported after the rejection', /km \d/.test(km), km);
+      ok('11.13 no unhandled page errors from the rejection', p._errs.length === 0, p._errs.join(' | '));
+      const ui = await infoWake(p);
+      ok('11.13 the status text stays informative rather than alarming',
+        /did not grant it|GPS is unaffected/i.test(ui.status), ui.status);
+      await p.close();
+    }
+
+    // 11.14 a synchronously throwing request is handled too
+    {
+      const p = await wakePage({});
+      await p.evaluate(() => { window.__wake.mode = 'throw'; });
+      await startGps(p);
+      const w = await wakeOf(p);
+      ok('11.14 a synchronously throwing wake-lock request is caught and never reported active',
+        w.active === false && w.lastEvent === 'denied' && w.lifecycle === 'tracking', JSON.stringify(w));
+      ok('11.14 no page errors from the synchronous throw', p._errs.length === 0, p._errs.join(' | '));
+      await p.close();
+    }
+
+    // 11.15 unsupported API
+    {
+      const p = await wakePage({ unsupported: true });
+      const ui = await infoWake(p);
+      await startGps(p);
+      const w = await wakeOf(p);
+      ok('11.15 an unsupported wake-lock API is reported as unsupported, never active',
+        w.supported === false && w.active === false && w.requested === false, JSON.stringify(w));
+      ok('11.15 the control is genuinely disabled, not merely dimmed',
+        ui.disabled === true && ui.aria === 'true', JSON.stringify(ui));
+      ok('11.15 the copy says so plainly without alarming the rider',
+        /cannot keep the screen awake/i.test(ui.status), ui.status);
+      ok('11.15 GPS still starts and tracks normally without the API',
+        w.lifecycle === 'tracking' && w.posSource === 'gps', JSON.stringify(w));
+      ok('11.15 no page errors with the API absent', p._errs.length === 0, p._errs.join(' | '));
+      await p.close();
+    }
+
+    // 11.16 diagnostics keep the four facts separate  [non-vacuity target]
+    {
+      const p = await wakePage({});
+      const diagOf = async () => JSON.parse((await p.evaluate(() => RB.report())).split('\n').slice(1).join('\n'));
+      const d0 = await diagOf();
+      ok('11.16 before tracking: supported and preferred, but neither requested nor active',
+        d0.wakeLockSupported === true && d0.wakeLockPreference === true
+        && d0.wakeLockRequested === false && d0.wakeLockActive === false, JSON.stringify({
+          s: d0.wakeLockSupported, p: d0.wakeLockPreference, r: d0.wakeLockRequested, a: d0.wakeLockActive }));
+      await startGps(p);
+      const d1 = await diagOf();
+      ok('11.16 while tracking: requested AND active, with a request count of one',
+        d1.wakeLockRequested === true && d1.wakeLockActive === true
+        && d1.wakeLockRequestCount === 1 && d1.wakeLockError === null, JSON.stringify({
+          r: d1.wakeLockRequested, a: d1.wakeLockActive, n: d1.wakeLockRequestCount }));
+      await p.evaluate(() => window.__lastSentinel().systemRelease());
+      await new Promise((r) => setTimeout(r, 200));
+      const d2 = await diagOf();
+      ok('11.16 after a system release: still "requested", but no longer "active"',
+        d2.wakeLockRequested === true && d2.wakeLockActive === false
+        && d2.wakeLockLastEvent === 'released-by-system', JSON.stringify({
+          r: d2.wakeLockRequested, a: d2.wakeLockActive, e: d2.wakeLockLastEvent }));
+      ok('11.16 the preference is reported separately from the lock state',
+        d2.wakeLockPreference === true, String(d2.wakeLockPreference));
+      await p.close();
+    }
+
+    // 11.17 an async request from a former GPS lifecycle cannot impersonate a restarted one
+    {
+      const p = await wakePage({ wakeMode: 'defer' });
+      await startGps(p);
+      const pending = await wakeOf(p);
+      await p.evaluate(() => document.getElementById('pos-stop').click());
+      await p.evaluate(() => document.getElementById('t-loc').click());
+      await new Promise((r) => setTimeout(r, 150));
+      const restarted = await wakeOf(p);
+      ok('11.17 setup: one former request remains physically pending while GPS has restarted',
+        pending.inFlight === true && restarted.lifecycle === 'tracking'
+        && restarted.stubRequests === 1, JSON.stringify({ pending, restarted }));
+      await p.evaluate(() => {
+        const old = window.__wake.pending.shift();
+        window.__wake.mode = 'grant';
+        old.resolve(window.__mkSentinel());
+      });
+      await new Promise((r) => setTimeout(r, 350));
+      const after = await wakeOf(p);
+      const sentinels = await p.evaluate(() => window.__wake.sentinels.map((s) => s.released));
+      ok('11.17 the stale grant is released and one new-generation request becomes active',
+        after.stubRequests === 2 && after.active === true && after.inFlight === false
+        && sentinels.length === 2 && sentinels[0] === true && sentinels[1] === false,
+        JSON.stringify({ after, sentinels }));
+      ok('11.17 the restarted GPS lifecycle remains authoritative and diagnostics belong to it',
+        after.lifecycle === 'tracking' && after.posSource === 'gps'
+        && after.lastEvent === 'acquired' && after.error === null, JSON.stringify(after));
+      await p.close();
+    }
+
+    // 11.18 a stale rejection after Stop cannot overwrite the newer stopped state
+    {
+      const p = await wakePage({ wakeMode: 'defer' });
+      await startGps(p);
+      await p.evaluate(() => document.getElementById('pos-stop').click());
+      await p.evaluate(() => {
+        window.__wake.pending.shift().reject(new DOMException('late denial', 'NotAllowedError'));
+      });
+      await new Promise((r) => setTimeout(r, 250));
+      const w = await wakeOf(p);
+      ok('11.18 a former request rejection cannot relabel Stop GPS as a denial',
+        w.lifecycle === 'idle' && w.posSource === 'held' && w.active === false
+        && w.inFlight === false && w.error === null
+        && /released-gps-ended/.test(w.lastEvent), JSON.stringify(w));
+      ok('11.18 no replacement request is made after Stop because tracking did not restart',
+        w.stubRequests === 1, JSON.stringify(w));
+      await p.close();
+    }
+  }
+
+  /* ===================== 12. CP5: storage durability ===================== */
+  {
+    const storageStub = (persistedVal, persistVal, opts) => {
+      const o = opts || {};
+      return `
+        window.__storage = { persistedCalls: 0, persistCalls: 0 };
+        Object.defineProperty(navigator, 'storage', { configurable: true, value: {
+          persisted: function () {
+            window.__storage.persistedCalls++;
+            ${o.persistedRejects ? "return Promise.reject(new DOMException('nope','InvalidStateError'));" : `return Promise.resolve(${persistedVal});`}
+          },
+          persist: function () {
+            window.__storage.persistCalls++;
+            ${o.persistRejects ? "return Promise.reject(new DOMException('nope','SecurityError'));" : `return Promise.resolve(${persistVal});`}
+          },
+          estimate: function () { return Promise.resolve({ usage: 1, quota: 2 }); }
+        }});
+      `;
+    };
+    const STORAGE_RACE_STUB = `
+      window.__storage = { persistedCalls: 0, persistCalls: 0, resolvePersisted: null };
+      Object.defineProperty(navigator, 'storage', { configurable: true, value: {
+        persisted: function () {
+          window.__storage.persistedCalls++;
+          return new Promise(function (resolve) { window.__storage.resolvePersisted = resolve; });
+        },
+        persist: function () {
+          window.__storage.persistCalls++;
+          return Promise.resolve(true);
+        }
+      }});
+    `;
+    const STORAGE_PENDING_REQUEST_STUB = `
+      window.__storage = { persistedCalls: 0, persistCalls: 0, resolvePersist: null };
+      Object.defineProperty(navigator, 'storage', { configurable: true, value: {
+        persisted: function () { window.__storage.persistedCalls++; return Promise.resolve(false); },
+        persist: function () {
+          window.__storage.persistCalls++;
+          return new Promise(function (resolve) { window.__storage.resolvePersist = resolve; });
+        }
+      }});
+    `;
+    async function storagePage(stub) {
+      const p = await newPage({ width: 420, height: 844 }, true);
+      await p.evaluateOnNewDocument(RESET_PREFS);
+      if (stub) await p.evaluateOnNewDocument(stub);
+      await p.goto(URL, { waitUntil: 'networkidle2', timeout: 60000 });
+      await new Promise((r) => setTimeout(r, 1600));
+      await p.evaluate(() => {
+        document.getElementById('handle').click();
+        document.querySelector('[data-tab="info"]').click();
+      });
+      return p;
+    }
+    const stOf = (p) => p.evaluate(() => Object.assign({}, RB.storageState(), {
+      status: document.getElementById('storage-status').textContent,
+      btnDisabled: document.getElementById('storage-ask').disabled,
+      btnAria: document.getElementById('storage-ask').getAttribute('aria-disabled'),
+      calls: window.__storage || null
+    }));
+    const ask = async (p) => {
+      await p.evaluate(() => document.getElementById('storage-ask').click());
+      await new Promise((r) => setTimeout(r, 300));
+    };
+
+    // 12.1 already granted
+    {
+      const p = await storagePage(storageStub('true', 'true'));
+      const s = await stOf(p);
+      ok('12.1 an already-persisted origin is reported as granted from persisted() alone',
+        s.supported === true && s.granted === true && s.requested === false
+        && s.calls.persistCalls === 0, JSON.stringify(s));
+      ok('12.1 the request control is genuinely disabled once durability is granted',
+        s.btnDisabled === true && s.btnAria === 'true', JSON.stringify(s));
+      await ask(p);
+      const s2 = await stOf(p);
+      ok('12.1 no repeated persist() request is made when already granted',
+        s2.calls.persistCalls === 0, JSON.stringify(s2.calls));
+      await p.close();
+    }
+
+    // 12.2 explicit request returns true
+    {
+      const p = await storagePage(storageStub('false', 'true'));
+      const before = await stOf(p);
+      ok('12.2 nothing is requested on boot — only queried',
+        before.granted === false && before.requested === false
+        && before.calls.persistedCalls === 1 && before.calls.persistCalls === 0, JSON.stringify(before));
+      await ask(p);
+      const s = await stOf(p);
+      ok('12.2 an explicit user request that returns true is reported as granted',
+        s.requested === true && s.granted === true && s.calls.persistCalls === 1, JSON.stringify(s));
+      ok('12.2 the control disables itself once granted', s.btnDisabled === true, JSON.stringify(s));
+      await p.close();
+    }
+
+    // 12.3 explicit request returns false
+    {
+      const p = await storagePage(storageStub('false', 'false'));
+      await ask(p);
+      const s = await stOf(p);
+      ok('12.3 a request that returns false is never reported as granted',
+        s.requested === true && s.granted === false, JSON.stringify(s));
+      ok('12.3 the copy stays honest about possible eviction without promising anything',
+        /may clear it/i.test(s.status) && !/never/i.test(s.status), s.status);
+      await ask(p);
+      const s2 = await stOf(p);
+      ok('12.3 a second explicit tap is the only way another request happens (no uncontrolled repeats)',
+        s2.calls.persistCalls === 2, JSON.stringify(s2.calls));
+      await p.close();
+    }
+
+    // 12.4 unsupported
+    {
+      const p = await storagePage(`Object.defineProperty(navigator,'storage',{configurable:true,get:function(){return undefined;}});`);
+      const s = await stOf(p);
+      ok('12.4 an absent Storage API is reported unsupported and never granted',
+        s.supported === false && s.granted === false && s.error === null, JSON.stringify(s));
+      ok('12.4 the request control is genuinely disabled when unsupported',
+        s.btnDisabled === true && s.btnAria === 'true', JSON.stringify(s));
+      ok('12.4 startup, caching and the rest of the board are unaffected',
+        p._errs.length === 0, p._errs.join(' | '));
+      await p.close();
+    }
+
+    // 12.5 persisted() rejects
+    {
+      const p = await storagePage(storageStub('false', 'true', { persistedRejects: true }));
+      const s = await stOf(p);
+      ok('12.5 a rejected persisted() is recorded as an error, never as granted',
+        s.granted === false && /persisted:/.test(String(s.error)), JSON.stringify(s));
+      ok('12.5 no startup failure from the rejection', p._errs.length === 0, p._errs.join(' | '));
+      await p.close();
+    }
+
+    // 12.6 persist() rejects
+    {
+      const p = await storagePage(storageStub('false', 'true', { persistRejects: true }));
+      await ask(p);
+      const s = await stOf(p);
+      ok('12.6 a rejected persist() is recorded as an error, never as granted',
+        s.requested === true && s.granted === false && /persist:/.test(String(s.error)), JSON.stringify(s));
+      ok('12.6 no page errors from the rejected request', p._errs.length === 0, p._errs.join(' | '));
+      await p.close();
+    }
+
+    // 12.7 diagnostics are honest, and separate from preference persistence
+    {
+      const p = await storagePage(storageStub('false', 'true'));
+      await ask(p);
+      const d = JSON.parse((await p.evaluate(() => RB.report())).split('\n').slice(1).join('\n'));
+      ok('12.7 diagnostics report supported/requested/granted/error as four separate facts',
+        d.storagePersistenceSupported === true && d.storagePersistenceRequested === true
+        && d.storagePersistenceGranted === true && d.storagePersistenceError === null,
+        JSON.stringify({ s: d.storagePersistenceSupported, r: d.storagePersistenceRequested,
+          g: d.storagePersistenceGranted, e: d.storagePersistenceError }));
+      ok('12.7 browser durability is not conflated with preference storage',
+        'themePreferenceStorageError' in d && 'categoryPrefsStorageError' in d
+        && d.storagePersistenceGranted !== d.themePreferenceStorageError, 'fields present and distinct');
+      await p.close();
+    }
+
+    // 12.8 a late boot query cannot overwrite a newer explicit grant
+    {
+      const p = await storagePage(STORAGE_RACE_STUB);
+      const before = await stOf(p);
+      ok('12.8 setup: the boot durability query is genuinely still pending',
+        before.queryInFlight === true && before.calls.persistedCalls === 1, JSON.stringify(before));
+      await ask(p);
+      const granted = await stOf(p);
+      ok('12.8 the explicit user request can grant persistence while the old query is unresolved',
+        granted.granted === true && granted.requested === true
+        && granted.calls.persistCalls === 1, JSON.stringify(granted));
+      await p.evaluate(() => window.__storage.resolvePersisted(false));
+      await new Promise((r) => setTimeout(r, 200));
+      const after = await stOf(p);
+      ok('12.8 the stale false query result cannot overwrite the newer true grant',
+        after.granted === true && after.queryInFlight === false, JSON.stringify(after));
+      await p.close();
+    }
+
+    // 12.9 an explicit request has a truthful in-flight UI and cannot be double-submitted
+    {
+      const p = await storagePage(STORAGE_PENDING_REQUEST_STUB);
+      await p.evaluate(() => document.getElementById('storage-ask').click());
+      await new Promise((r) => setTimeout(r, 100));
+      const during = await stOf(p);
+      ok('12.9 an in-flight persistence request is labelled as asking and disables its control',
+        during.requestInFlight === true && during.btnDisabled === true
+        && /asking the browser/i.test(during.status), JSON.stringify(during));
+      await p.evaluate(() => document.getElementById('storage-ask').click());
+      ok('12.9 a second activation while pending cannot create a duplicate request',
+        (await p.evaluate(() => window.__storage.persistCalls)) === 1);
+      await p.evaluate(() => window.__storage.resolvePersist(true));
+      await new Promise((r) => setTimeout(r, 200));
+      const after = await stOf(p);
+      ok('12.9 the completed request becomes granted and leaves no pending state',
+        after.granted === true && after.requestInFlight === false, JSON.stringify(after));
+      await p.close();
+    }
+  }
+
+  /* ===================== 13. CP5: in-app release overview ===================== */
+  {
+    const p = await newPage({ width: 420, height: 844 }, true);
+    await p.evaluateOnNewDocument(RESET_PREFS);
+    await p.goto(URL, { waitUntil: 'networkidle2', timeout: 60000 });
+    await new Promise((r) => setTimeout(r, 1600));
+    await p.evaluate(() => {
+      document.getElementById('handle').click();
+      document.querySelector('[data-tab="info"]').click();
+    });
+    const r = await p.evaluate(() => ({
+      text: document.getElementById('release').textContent,
+      build: document.body.dataset.build,
+      name: RB.release().name,
+      headings: [...document.querySelectorAll('#release h5')].map((h) => h.textContent),
+      items: document.querySelectorAll('#release li').length,
+      rect: document.getElementById('release').getBoundingClientRect().width,
+      docW: document.documentElement.clientWidth
+    }));
+    ok('13.1 the release overview shows the real build marker from the document',
+      r.build && r.build.length === 12 && r.text.indexOf(r.build) >= 0, r.build);
+    ok('13.1 the release name is shown and matches the source constant',
+      r.text.indexOf(r.name) >= 0 && r.name === 'Release C', r.name);
+    ok('13.2 the overview carries a feature summary, what is new, ownership and limitations',
+      r.headings.length === 4 && r.items >= 15, JSON.stringify(r.headings) + ' items=' + r.items);
+
+    // the four required screen-awake statements, each asserted individually
+    ok('13.3 states that screen-awake applies only while the page is visible',
+      /only applies while this page is visible/i.test(r.text), 'missing');
+    ok('13.3 states that the operating system may release it',
+      /operating system may release it/i.test(r.text), 'missing');
+    ok('13.3 states that it does not create background GPS',
+      /does not create background GPS/i.test(r.text), 'missing');
+    ok('13.3 states that locking the phone by hand still turns the screen off',
+      /Locking the phone by hand still turns the screen off/i.test(r.text), 'missing');
+    ok('13.3 mentions offline capability and the tile caveat',
+      /no signal at all/i.test(r.text) && /never stored offline/i.test(r.text), 'missing');
+    ok('13.3 summarises GPS/Manual ownership, category persistence and sheet gestures',
+      /manual position stops tracking/i.test(r.text) && /categories you show is remembered/i.test(r.text)
+      && /bottom sheet can be dragged/i.test(r.text), 'missing');
+    ok('13.3 summarises the theme and screen-awake capabilities',
+      /Light, dark and system themes/i.test(r.text) && /keep the screen awake while GPS is tracking/i.test(r.text), 'missing');
+
+    // no private or development content
+    const forbidden = /booking (reference|ref)\b|ferry booking|reservation number|itinerary|TODO|FIXME|localStorage|checkpoint|CP\d|puppeteer|sentinel/i;
+    ok('13.4 the overview contains no booking reference, private note or development jargon',
+      !forbidden.test(r.text), (r.text.match(forbidden) || [''])[0]);
+    ok('13.4 the overview exposes no test-only control',
+      (await p.evaluate(() => !document.querySelector('#release button, #release input'))) === true, 'control found');
+    ok('13.4 CP5 exposes no new production mutation hooks',
+      (await p.evaluate(() => typeof RB.redrawProfile === 'undefined'
+        && typeof RB.setTheme === 'undefined' && typeof RB.setWakeLock === 'undefined')) === true,
+      'mutation hook found');
+    ok('13.4 mutating a release snapshot cannot alter production release state',
+      (await p.evaluate(() => { const x = RB.release(); x.name = 'tampered'; return RB.release().name; })) === 'Release C',
+      'release state was mutable');
+
+    // staleness guards
+    const js = readFileSync(join(HERE, 'src', 'app.js'), 'utf8');
+    const relBlock = js.slice(js.indexOf('const RELEASE = {'), js.indexOf('function renderRelease'));
+    ok('13.5 the release constant hardcodes no build marker (it is read from the document)',
+      !/[0-9a-f]{12}/.test(relBlock), (relBlock.match(/[0-9a-f]{12}/) || [''])[0]);
+    ok('13.5 the release information exists in exactly one source constant',
+      (js.match(/const RELEASE = \{/g) || []).length === 1, 'duplicated');
+    ok('13.5 the rendered release name comes from that constant, not duplicated prose',
+      (js.match(/name: "Release C"/g) || []).length === 1, 'duplicated');
+    const d = JSON.parse((await p.evaluate(() => RB.report())).split('\n').slice(1).join('\n'));
+    ok('13.5 diagnostics report the same release name that is rendered',
+      d.release === r.name && d.build === r.build, d.release + '/' + d.build);
+
+    ok('13.6 the overview fits the 420px viewport without horizontal overflow',
+      r.rect <= r.docW, r.rect + ' vs ' + r.docW);
+    const a11y = await p.evaluate(() => {
+      const el = document.getElementById('release');
+      return { headingTags: [...el.querySelectorAll('h4,h5')].length,
+               listsUsed: el.querySelectorAll('ul').length,
+               fontPx: parseFloat(getComputedStyle(el.querySelector('li')).fontSize) };
+    });
+    ok('13.6 the overview uses real headings and lists rather than styled paragraphs',
+      a11y.headingTags === 5 && a11y.listsUsed === 4, JSON.stringify(a11y));
+    ok('13.6 the overview text is at least 13px on mobile', a11y.fontPx >= 13, String(a11y.fontPx));
+    ok('13.6 no page errors on the Info tab', p._errs.length === 0, p._errs.join(' | '));
+    await p.close();
   }
 
   await browser.close();

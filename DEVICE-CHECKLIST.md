@@ -53,6 +53,33 @@ text.
     Route, points, profile and ahead list should all still be there, with a
     "No background map" notice.
 
+## Release C — night and power
+
+10a. Open **Info → Appearance**. Check System, Light and Dark:
+   - the sheet, toolbar, position card, profile and form controls all change;
+   - the route/POI classification remains understandable on the basemap;
+   - close and reopen the Home Screen app: the chosen setting should remain;
+   - choose System, then change the iPhone appearance: the board should follow.
+10b. In Dark mode, scrub and pin on the elevation profile. Its line, fill and
+    cursor must remain clear, and no text or control should disappear.
+10c. Open **Info → Screen**. With **Keep screen awake while tracking** on:
+   - before GPS starts, the text should say it is ready, not active;
+   - after a valid GPS fix, it should say active where iOS supports Wake Lock;
+   - leave the phone untouched for longer than the normal Auto-Lock interval;
+   - tap **Stop GPS**: the active claim must disappear immediately;
+   - start GPS again, then choose ⊕: manual takeover must release it too;
+   - lock the phone manually: it must still lock (expected and required).
+10d. If iOS says the API is unsupported or releases the lock, confirm GPS and
+    ahead distances continue normally. Copy the diagnostic report and include
+    `wakeLockSupported`, `wakeLockActive`, `wakeLockLastEvent` and any error.
+10e. Open **Info → Offline storage**. Note the initial status. Press **Ask the
+    browser to keep offline data** once; report whether it becomes Granted,
+    Not granted or Unsupported. No result is a promise that iOS will never
+    evict data, so the Airplane Mode reload remains the decisive field check.
+10f. At the top of Info, confirm **Release C** shows the same 12-character
+    build marker as **Copy diagnostic report** and contains no personal ferry
+    booking reference.
+
 ## Optional — "Open as Web App"
 
 iOS 26 added a per-site toggle in the Add to Home Screen sheet, on by
