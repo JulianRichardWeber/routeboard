@@ -33,10 +33,16 @@ body.notiles .leaflet-container{background:
    these are the matching visual affordances. */
 #t-loc[data-state="acquiring"]{background:var(--gps);color:#fff;border-color:var(--gps);
   animation:loc-pulse 1.4s ease-in-out infinite}
-#t-loc[data-state="tracking"]{background:var(--gps);color:#fff;border-color:var(--gps)}
+#t-loc[data-state="gps"]{background:var(--gps);color:#fff;border-color:var(--gps)}
 #t-loc[data-state="error"]{background:var(--paper);color:var(--warn);border-color:var(--warn)}
 #t-loc[data-state="held"]{background:var(--paper);color:var(--gps);
   border-color:var(--gps);border-style:dashed}
+/* Manual position: the SAME purple already used for the manual marker
+   (--pin), so the button and the map read as one visual language rather than
+   introducing an unrelated colour. Dashed like "held", since both states mean
+   "not live GPS", distinguished from each other by colour and by the label. */
+#t-loc[data-state="manual"]{background:var(--paper);color:var(--pin);
+  border-color:var(--pin);border-style:dashed}
 @keyframes loc-pulse{0%,100%{opacity:1}50%{opacity:.55}}
 
 /* ---------- toolbar tooltips ----------

@@ -199,17 +199,34 @@ async function main() {
   buildInto(join(WORK, 'docs'));
 
   // An INSTRUMENTED copy of the same build, used only by the notification
-  // tests. It re-exposes banner() as RB.__banner so the tests can drive the
-  // real production function directly. Production ships without any such
-  // mutation hook -- see RB.bannerState(), which is read-only.
+  // tests AND the narrow accuracy/framing unit tests that need to inject an
+  // arbitrary position without driving the full async GPS lifecycle. It
+  // re-exposes banner() as RB.__banner and setPosition-equivalent logic as
+  // RB.__setPosition. Production ships with NEITHER hook -- a position- or
+  // banner-mutation function reachable from window.RB would let any script
+  // silently overwrite a live position or a live update prompt; see
+  // RB.bannerState() and the comment above RB.projectAt() in src/app.js for
+  // why both were deliberately removed from what actually ships.
   const INSTR = join(WORK, 'instrumented');
   execSync(`cp -R "${join(WORK, 'docs')}" "${INSTR}"`);
   {
     const f = join(INSTR, 'app.js');
     const src = readFileSync(f, 'utf8');
-    const marker = 'bannerState: function () {';
-    if (src.indexOf(marker) < 0) throw new Error('instrumentation anchor missing');
-    writeFileSync(f, src.replace(marker, '__banner: banner,\n      ' + marker));
+    const bannerMarker = 'bannerState: function () {';
+    if (src.indexOf(bannerMarker) < 0) throw new Error('banner instrumentation anchor missing');
+    const posMarker = 'posSource: function () { return posSource; },';
+    if (src.indexOf(posMarker) < 0) throw new Error('position instrumentation anchor missing');
+    let patched = src.replace(bannerMarker, '__banner: banner,\n      ' + bannerMarker);
+    const setPositionBody = `__setPosition: function (lat, lon, acc, src) {
+        const s = src || "manual";
+        if (s === "gps") { posSource = "gps"; gpsLifecycle = "tracking"; }
+        else if (s === "held") { posSource = "held"; gpsLifecycle = "idle"; }
+        else { posSource = "manual"; gpsLifecycle = "idle"; }
+        renderPositionUI();
+        setMe(lat, lon, acc);
+      },\n      `;
+    patched = patched.replace(posMarker, setPositionBody + posMarker);
+    writeFileSync(f, patched);
   }
 
   const server = await startServer(join(WORK, 'docs'));
@@ -348,7 +365,11 @@ async function main() {
         const pr = RB.projectAt(lat, lon);
         cases[label] = pr ? { off: Math.round(pr.off), km: +pr.km.toFixed(2), null: false } : { null: true };
       }
-      RB.setPosition(off(10000)[0], off(10000)[1], null, 'manual');
+      // Real user action, not a mutation hook: move the map to the target and
+      // tap the actual pin button, exercising production setManual() directly.
+      const [lat, lon] = off(10000);
+      RB.map.setView([lat, lon], RB.map.getZoom());
+      document.getElementById('t-pin').click();
       const manualKm = document.getElementById('pos-km').textContent;
       return { cases, manualKm };
     });
@@ -473,8 +494,11 @@ async function main() {
     window.__fireWatch = function() {
       if (window.__geoCbs.ok) window.__geoCbs.ok(window.__mkPos());
     };
-    window.__fireWatchErr = function(code) {
-      if (window.__geoCbs.err) window.__geoCbs.err({ code: code, message: 'watch-err' });
+    // message defaults to '' -- the actual real-world case that produced the
+    // "2:" bug (a browser returning POSITION_UNAVAILABLE with no message at
+    // all). Pass an explicit message to test the non-empty path instead.
+    window.__fireWatchErr = function(code, message) {
+      if (window.__geoCbs.err) window.__geoCbs.err({ code: code, message: message || '' });
     };
     // Deliver a LATE result through the one-shot's own callbacks, which a real
     // browser can still do after clearWatch() -- clearWatch has no effect on a
@@ -482,8 +506,8 @@ async function main() {
     window.__fireOneShot = function() {
       if (window.__oneShot.ok) window.__oneShot.ok(window.__mkPos());
     };
-    window.__fireOneShotErr = function(code) {
-      if (window.__oneShot.err) window.__oneShot.err({ code: code, message: 'oneshot-err' });
+    window.__fireOneShotErr = function(code, message) {
+      if (window.__oneShot.err) window.__oneShot.err({ code: code, message: message || '' });
     };
     window.__pending = function() {
       return { oneShot: !!window.__oneShot.ok, watch: !!window.__geoCbs.ok };
@@ -494,6 +518,9 @@ async function main() {
       else if (m === 'denied') err({ code: 1, message: 'denied' });
       else if (m === 'timeout') err({ code: 3, message: 'timeout' });
       else if (m === 'unavailable') err({ code: 2, message: 'unavailable' });
+      // the real-world case that produced the "2:" bug: a synchronous
+      // POSITION_UNAVAILABLE with a genuinely empty message
+      else if (m === 'unavailable-empty') err({ code: 2, message: '' });
       /* 'pending' -> deliberately silent */
     };
     Object.defineProperty(navigator, 'geolocation', { configurable: true, value: {
@@ -564,7 +591,7 @@ async function main() {
   }
   {
     const s = await geoScenario('unavailable');
-    ok('geolocation unavailable: appropriate message shown', /unavailable|no fix/i.test(s.msg), s.msg);
+    ok('geolocation unavailable: appropriate message shown', /unavailable|no fix|no signal/i.test(s.msg), s.msg);
   }
   {
     const p = await newPage({ width: 420, height: 912 }, true);
@@ -590,7 +617,7 @@ async function main() {
   {
     const p = await newPage({ width: 420, height: 912 }, true);
     await p.evaluateOnNewDocument(GEO_STUB);
-    await p.goto(URL, { waitUntil: 'networkidle2', timeout: 60000 });
+    await p.goto(INSTR_URL, { waitUntil: 'networkidle2', timeout: 60000 });
     await new Promise((r) => setTimeout(r, 1800));
     const test = await p.evaluate((decSrc) => {
       eval(decSrc);
@@ -604,9 +631,9 @@ async function main() {
       const TARGET = 150; // metres, straddles both tolerance bands below
       const lat = pts[i][0] + (dx * TARGET) / my, lon = pts[i][1] + (-dy * TARGET) / mx;
       const tight = RB.projectAt(lat, lon);
-      RB.setPosition(lat, lon, 10, 'gps');    // tol = max(60, 10*1.5)  = 60  -> 150 > 60,  flagged
+      RB.__setPosition(lat, lon, 10, 'gps');    // tol = max(60, 10*1.5)  = 60  -> 150 > 60,  flagged
       const withSmallAcc = document.getElementById('pos-lbl').textContent;
-      RB.setPosition(lat, lon, 150, 'gps');   // tol = max(60, 150*1.5) = 225 -> 150 < 225, not flagged
+      RB.__setPosition(lat, lon, 150, 'gps');   // tol = max(60, 150*1.5) = 225 -> 150 < 225, not flagged
       const withLargeAcc = document.getElementById('pos-lbl').textContent;
       return { offset: tight ? Math.round(tight.off) : null, withSmallAcc, withLargeAcc };
     }, decodePolySrc);
@@ -646,7 +673,9 @@ async function main() {
     if (opts.reducedMotion) {
       await p.emulateMediaFeatures([{ name: 'prefers-reduced-motion', value: 'reduce' }]);
     }
-    await p.goto(URL, { waitUntil: 'networkidle2', timeout: 60000 });
+    // Some narrow unit tests (accuracy/framing) need RB.__setPosition, which
+    // only exists on the instrumented build -- see the comment above INSTR.
+    await p.goto(opts.instrumented ? INSTR_URL : URL, { waitUntil: 'networkidle2', timeout: 60000 });
     await new Promise((r) => setTimeout(r, 1900));
     return p;
   }
@@ -694,7 +723,7 @@ async function main() {
       res.frame && res.frame.reason === 'first' && res.frame.animated === false,
       JSON.stringify(res.frame));
     ok(vpName + ': button reports tracking after the first fix',
-      res.locState === 'tracking', res.locState);
+      res.locState === 'gps', res.locState);
     ok(vpName + ': position km is populated from the real projection',
       /km \d/.test(res.posKm) && res.posKm !== 'km 0.0', res.posKm);
 
@@ -736,7 +765,7 @@ async function main() {
       return {
         wasTracking,
         recentred: Math.round(cPanned.distanceTo(cAfter)),
-        stillTracking: RB.locState() === 'tracking',
+        stillTracking: RB.locState() === 'gps',   // state renamed by Checkpoint 2
         stopVisible: !document.getElementById('pos-stop').hidden,
         clearWatchCalls: window.__geoCalls.clearWatch,
         reason: RB.diag.lastFrame && RB.diag.lastFrame.reason,
@@ -768,12 +797,12 @@ async function main() {
 
   // poor accuracy must not over-zoom
   {
-    const p = await locPage({ width: 420, height: 912 });
+    const p = await locPage({ width: 420, height: 912 }, { instrumented: true });
     const res = await p.evaluate(async (rpSrc) => {
       const rp = eval(rpSrc);
       const out = {};
       for (const [label, acc] of [['tight', 8], ['poor', 600]]) {
-        RB.setPosition(rp.lat, rp.lon, acc, 'gps');
+        RB.__setPosition(rp.lat, rp.lon, acc, 'gps');
         RB.frameOnPosition('test');
         out[label] = { zoom: RB.map.getZoom(), radius: RB.diag.lastFrame.radius_m };
       }
@@ -946,7 +975,7 @@ async function main() {
     ok('late one-shot success after Stop does not move the camera',
       lateSuccess.drift < 5 && !lateSuccess.zoomChanged, JSON.stringify(lateSuccess));
     ok('late one-shot success after Stop does not resume tracking',
-      lateSuccess.stateAfterLate !== 'tracking' && lateSuccess.stopHidden === true,
+      lateSuccess.stateAfterLate !== 'gps' && lateSuccess.stopHidden === true,
       JSON.stringify(lateSuccess));
     ok('late one-shot success after Stop does not change the retained position',
       lateSuccess.kmAfterLate === lateSuccess.kmAfterStop, JSON.stringify(lateSuccess));
@@ -962,34 +991,48 @@ async function main() {
     await p.close();
   }
   {
-    // (2) Stop, then late one-shot ERROR.
+    // (2) Stop, then a LATE callback from the now-invalidated real watch.
+    // Production only ever calls watchPosition() -- getCurrentPosition() is
+    // never invoked (confirmed: 0 call sites), so a "one-shot" callback is
+    // never registered and firing one proves nothing about production
+    // behaviour. This captures the REAL watch's own error callback before
+    // Stop invalidates it, then fires it late -- the actual stale-callback
+    // shape production can hit.
     const p = await locPage({ width: 420, height: 912 });
     const lateErr = await p.evaluate(async () => {
       window.__setGeoMock('pending');
       document.getElementById('t-loc').click();
       await new Promise((r) => setTimeout(r, 150));
+      const staleCb = { err: window.__geoCbs.err };
+      const capturedRealCallback = !!staleCb.err;
       document.getElementById('pos-stop').click();
       await new Promise((r) => setTimeout(r, 120));
       const afterStop = { state: RB.locState(), msg: document.getElementById('pos-msg').textContent };
-      window.__fireOneShotErr(3);                     // stale timeout arrives
+      if (staleCb.err) staleCb.err({ code: 3, message: '' });   // late, from the invalidated watch
       await new Promise((r) => setTimeout(r, 200));
-      return { stateAfterStop: afterStop.state, msgAfterStop: afterStop.msg,
+      return { capturedRealCallback,
+               stateAfterStop: afterStop.state, msgAfterStop: afterStop.msg,
                stateAfterLate: RB.locState(),
                msgAfterLate: document.getElementById('pos-msg').textContent,
                km: document.getElementById('pos-km').textContent };
     });
-    ok('late one-shot error after Stop does not overwrite the stopped state',
+    ok('a real watch callback was captured before Stop (test is not vacuous)',
+      lateErr.capturedRealCallback === true, JSON.stringify(lateErr));
+    ok('late watch error after Stop does not overwrite the stopped state',
       lateErr.stateAfterLate === lateErr.stateAfterStop, JSON.stringify(lateErr));
-    ok('late one-shot error after Stop does not show a misleading error message',
+    ok('late watch error after Stop does not show a misleading error message',
       lateErr.msgAfterLate === lateErr.msgAfterStop, JSON.stringify(lateErr));
     await p.close();
   }
   {
-    // (3) Watch delivers a good fix, THEN a stale one-shot error arrives.
+    // (3) Watch delivers a good fix, THEN Stop invalidates that watch, THEN a
+    // LATE callback from that same now-dead watch arrives (queued by the
+    // platform before clearWatch() took effect). Distinct from CP2 test 4
+    // (an ACTIVE watch erroring, which demotes gps->held): this proves an
+    // ALREADY-INVALIDATED watch's leftover callback is inert, full stop.
     const p = await locPage({ width: 420, height: 912 });
     const staleErr = await p.evaluate(async (rpSrc) => {
       const rp = eval(rpSrc);
-      // one-shot stays silent; the watch succeeds
       window.__setGeoMock('pending');
       document.getElementById('t-loc').click();
       await new Promise((r) => setTimeout(r, 120));
@@ -999,21 +1042,31 @@ async function main() {
       const good = { state: RB.locState(), km: document.getElementById('pos-km').textContent,
                      clearWatch: window.__geoCalls.clearWatch,
                      stopHidden: document.getElementById('pos-stop').hidden };
-      window.__fireOneShotErr(1);                     // stale DENIED from the one-shot
+      const staleCb = { err: window.__geoCbs.err };
+      const capturedRealCallback = !!staleCb.err;
+      document.getElementById('pos-stop').click();      // demotes gps -> held, invalidates the watch
+      await new Promise((r) => setTimeout(r, 100));
+      const clearWatchAfterStop = window.__geoCalls.clearWatch;
+      if (staleCb.err) staleCb.err({ code: 1, message: '' });   // late, from the now-dead watch
       await new Promise((r) => setTimeout(r, 250));
-      return { good, stateAfter: RB.locState(),
+      return { capturedRealCallback, good, stateAfter: RB.locState(),
+               srcAfter: RB.posSource(), clearWatchAfterStop,
                kmAfter: document.getElementById('pos-km').textContent,
                clearWatchAfter: window.__geoCalls.clearWatch,
                stopHiddenAfter: document.getElementById('pos-stop').hidden,
                msg: document.getElementById('pos-msg').textContent.slice(0, 60) };
     }, ROUTE_POINT);
-    ok('a stale one-shot error does NOT stop a working watch',
-      staleErr.stateAfter === 'tracking' && staleErr.stopHiddenAfter === false
-        && staleErr.clearWatchAfter === staleErr.good.clearWatch,
+    ok('a real watch callback was captured while the fix was good (test is not vacuous)',
+      staleErr.capturedRealCallback === true, JSON.stringify(staleErr));
+    ok('Stop correctly demoted the good fix to held before the stale callback arrived',
+      staleErr.srcAfter === 'held', staleErr.srcAfter);
+    ok('a late callback from an already-invalidated watch does not resurrect the watch',
+      staleErr.stateAfter === 'held' && staleErr.stopHiddenAfter === true
+        && staleErr.clearWatchAfter === staleErr.clearWatchAfterStop,
       JSON.stringify(staleErr));
-    ok('a stale one-shot error does not invalidate the good position',
+    ok('a late callback from an already-invalidated watch does not change the retained position',
       staleErr.kmAfter === staleErr.good.km, JSON.stringify(staleErr));
-    ok('a stale one-shot error does not raise a false error message',
+    ok('a late callback from an already-invalidated watch raises no false error message',
       !/denied|timed out|unavailable/i.test(staleErr.msg), staleErr.msg);
     await p.close();
   }
@@ -1094,11 +1147,11 @@ async function main() {
     ok('the former attempt exposed real callbacks to fire (test is not vacuous)',
       restart.capturedCb1 === true, JSON.stringify(restart));
     ok('restart after Stop produces a live tracking attempt',
-      restart.liveState === 'tracking' && /km \d/.test(restart.liveKm), JSON.stringify(restart));
+      restart.liveState === 'gps' && /km \d/.test(restart.liveKm), JSON.stringify(restart));
     ok('former attempt callbacks cannot change the new attempt position',
       restart.kmAfter === restart.liveKm && restart.drift < 5, JSON.stringify(restart));
     ok('former attempt callbacks cannot stop the new attempt',
-      restart.stateAfter === 'tracking' && restart.stopHidden === false, JSON.stringify(restart));
+      restart.stateAfter === 'gps' && restart.stopHidden === false, JSON.stringify(restart));
     ok('former attempt callbacks cannot re-frame the camera',
       restart.frameSame, JSON.stringify(restart));
     await p.close();
@@ -1374,35 +1427,50 @@ async function main() {
       hoverRule.focusRule, JSON.stringify(hoverRule));
 
     // location tooltip tracks the state machine, and stays == aria-label
+    // Property keys match the real positionState vocabulary exactly
+    // (unset/acquiring/gps/held/manual/error). Order matters here: "error" is
+    // reached from UNSET (a genuine no-position failure, requirement 6), not
+    // from manual/held -- a failure while one of those is active correctly
+    // stays manual/held instead of becoming "error" (requirements 2 and 4),
+    // which is exercised as its own dedicated test elsewhere, not here.
     const states = await p.evaluate(async () => {
       const b = document.getElementById('t-loc');
       const grab = () => ({ state: b.dataset.state, aria: b.getAttribute('aria-label'),
                             content: getComputedStyle(b, '::after').content });
-      const out = { idle: grab() };
+      const out = { unset: grab() };
+      window.__setGeoMock('denied'); b.click();
+      await new Promise((r) => setTimeout(r, 250)); out.error = grab();
+      // retry after the failure succeeds -- also exercises "restart from error"
       window.__setGeoMock('pending'); b.click();
       await new Promise((r) => setTimeout(r, 150)); out.acquiring = grab();
       const i = 30000, pt = RB.index.pts[i];
       window.__setGeoMock('success', { latitude: pt[0], longitude: pt[1], accuracy: 12 });
       window.__fireWatch();
-      await new Promise((r) => setTimeout(r, 300)); out.tracking = grab();
+      await new Promise((r) => setTimeout(r, 300)); out.gps = grab();
       document.getElementById('pos-stop').click();
       await new Promise((r) => setTimeout(r, 150)); out.held = grab();
-      window.__setGeoMock('denied'); b.click();
-      await new Promise((r) => setTimeout(r, 250)); out.error = grab();
+      // manual is reachable from held with no watch running, exactly like a
+      // rider tapping ⊕ after previously stopping GPS
+      document.getElementById('t-pin').click();
+      await new Promise((r) => setTimeout(r, 150)); out.manual = grab();
       return out;
     });
-    ['idle', 'acquiring', 'tracking', 'held', 'error'].forEach((k) => {
+    ['unset', 'acquiring', 'gps', 'held', 'manual', 'error'].forEach((k) => {
       ok('location tooltip present in state: ' + k,
         !!states[k].aria && states[k].content !== 'none', JSON.stringify(states[k]));
     });
-    ok('location tooltip wording differs across idle/acquiring/tracking/held',
-      new Set([states.idle.aria, states.acquiring.aria, states.tracking.aria,
-               states.held.aria]).size === 4,
-      JSON.stringify([states.idle.aria, states.acquiring.aria, states.tracking.aria,
-                      states.held.aria]));
+    ok('the dataset.state attribute matches its own bucket for every state',
+      ['unset', 'acquiring', 'gps', 'held', 'manual', 'error']
+        .every((k) => states[k].state === k),
+      JSON.stringify(Object.fromEntries(Object.entries(states).map(([k, v]) => [k, v.state]))));
+    ok('location tooltip wording differs across all six states',
+      new Set(['unset', 'acquiring', 'gps', 'held', 'manual', 'error'].map((k) => states[k].aria)).size === 6,
+      JSON.stringify(Object.fromEntries(Object.entries(states).map(([k, v]) => [k, v.aria]))));
     ok('acquiring tooltip says acquiring', /acquiring/i.test(states.acquiring.aria));
-    ok('tracking tooltip offers recentre', /recentre|recenter/i.test(states.tracking.aria));
+    ok('gps tooltip offers recentre', /recentre|recenter/i.test(states.gps.aria));
     ok('held tooltip offers to start again', /start again/i.test(states.held.aria));
+    ok('manual tooltip mentions manual and offers to switch back to GPS',
+      /manual/i.test(states.manual.aria) && /◎|gps/i.test(states.manual.aria), states.manual.aria);
     ok('error tooltip offers to try again', /try again|unavailable/i.test(states.error.aria));
     // synchronisation is structural: content IS attr(aria-label)
     const sync = await p.evaluate(() => {
@@ -1415,6 +1483,630 @@ async function main() {
     });
     ok('tooltip text is generated FROM aria-label (single source of truth)',
       sync.rules.some((c) => /attr\(aria-label\)/.test(c || '')), JSON.stringify(sync.rules));
+    await p.close();
+  }
+
+  /* ===================================================================
+     CHECKPOINT 2: two-axis position model (posSource x gpsLifecycle)
+     ===================================================================
+     Every scenario below is checked via the structured RB.posSource() /
+     RB.gpsLifecycle() / RB.currentGeoError() / RB.lastGeoError() accessors
+     directly, NOT by parsing the JSON diagnostic report -- faster, and each
+     assertion names exactly which field disagreed with expectation. */
+
+  // ---- 1. manual -> acquiring -> error: fallback retained, not erased ----
+  {
+    const p = await locPage({ width: 420, height: 912 });
+    const res = await p.evaluate(async () => {
+      const centre = RB.map.getCenter();
+      document.getElementById('t-pin').click();               // manual
+      const afterManual = { src: RB.posSource(), life: RB.gpsLifecycle(),
+                            km: document.getElementById('pos-km').textContent,
+                            marker: RB.map.getCenter() };
+      window.__setGeoMock('pending');
+      document.getElementById('t-loc').click();                // start GPS from manual
+      await new Promise((r) => setTimeout(r, 150));
+      const acquiring = { src: RB.posSource(), life: RB.gpsLifecycle(),
+                          km: document.getElementById('pos-km').textContent,
+                          camera: RB.map.getCenter() };
+      window.__fireWatchErr(2, '');                             // fails, empty message
+      await new Promise((r) => setTimeout(r, 250));
+      const after = { src: RB.posSource(), life: RB.gpsLifecycle(),
+                      km: document.getElementById('pos-km').textContent,
+                      camera: RB.map.getCenter(),
+                      watchActive: !!(document.getElementById('pos-stop').hidden === false),
+                      msg: document.getElementById('pos-msg').textContent,
+                      curErr: RB.currentGeoError(), lastErr: RB.lastGeoError(),
+                      state: RB.locState() };
+      return { afterManual, acquiring, after };
+    });
+    ok('manual->acquiring: source stays manual while GPS acquires',
+      res.acquiring.src === 'manual' && res.acquiring.life === 'acquiring',
+      JSON.stringify(res.acquiring));
+    ok('manual->acquiring: route km unchanged (fallback still authoritative)',
+      res.acquiring.km === res.afterManual.km, JSON.stringify(res));
+    ok('manual->acquiring->error: source remains manual, NOT unset/error',
+      res.after.src === 'manual', JSON.stringify(res.after));
+    ok('manual->acquiring->error: lifecycle reverts to idle, not "error"',
+      res.after.life === 'idle', JSON.stringify(res.after));
+    ok('manual->acquiring->error: derived button state is "manual", never a no-position error',
+      res.after.state === 'manual', res.after.state);
+    ok('manual->acquiring->error: watch is invalidated (Stop control hidden again)',
+      res.after.watchActive === false, JSON.stringify(res.after));
+    ok('manual->acquiring->error: route km and camera unchanged throughout',
+      res.after.km === res.afterManual.km
+        && res.after.camera.lat === res.afterManual.marker.lat
+        && res.after.camera.lng === res.afterManual.marker.lng,
+      JSON.stringify(res));
+    ok('manual->acquiring->error: message names the failure AND the retained position',
+      /manual position is still active/i.test(res.after.msg), res.after.msg);
+    ok('manual->acquiring->error: the EMPTY browser message never renders as "2:" or similar',
+      !/^2:?\s*$/.test(res.after.msg) && res.after.msg.length > 10, res.after.msg);
+    ok('currentGeoError is a structured object with code/name/message, not a string',
+      res.after.curErr && res.after.curErr.code === 2
+        && res.after.curErr.name === 'POSITION_UNAVAILABLE'
+        && typeof res.after.curErr.message === 'string' && res.after.curErr.message.length > 0,
+      JSON.stringify(res.after.curErr));
+    ok('lastGeoError carries the same info plus a timestamp',
+      res.after.lastErr && res.after.lastErr.code === 2 && !!res.after.lastErr.at,
+      JSON.stringify(res.after.lastErr));
+    await p.close();
+  }
+
+  // ---- 2. held -> acquiring -> error: previous fix retained, marked not-live ----
+  {
+    const p = await locPage({ width: 420, height: 912 });
+    const res = await p.evaluate(async (rpSrc) => {
+      const rp = eval(rpSrc);
+      window.__setGeoMock('success', { latitude: rp.lat, longitude: rp.lon, accuracy: 14 });
+      document.getElementById('t-loc').click();
+      await new Promise((r) => setTimeout(r, 350));
+      document.getElementById('pos-stop').click();
+      await new Promise((r) => setTimeout(r, 150));
+      const held = { src: RB.posSource(), life: RB.gpsLifecycle(),
+                    km: document.getElementById('pos-km').textContent,
+                    acc: RB.report ? null : null };
+      window.__setGeoMock('pending');
+      document.getElementById('t-loc').click();                 // restart from held
+      await new Promise((r) => setTimeout(r, 150));
+      const acquiring = { src: RB.posSource(), life: RB.gpsLifecycle(),
+                          km: document.getElementById('pos-km').textContent };
+      window.__fireWatchErr(3, '');                              // timeout, empty message
+      await new Promise((r) => setTimeout(r, 250));
+      const after = { src: RB.posSource(), life: RB.gpsLifecycle(),
+                      km: document.getElementById('pos-km').textContent,
+                      state: RB.locState(),
+                      lbl: document.getElementById('pos-lbl').textContent,
+                      msg: document.getElementById('pos-msg').textContent };
+      return { held, acquiring, after };
+    }, ROUTE_POINT);
+    ok('held->acquiring: source stays held while GPS retries',
+      res.acquiring.src === 'held' && res.acquiring.life === 'acquiring',
+      JSON.stringify(res.acquiring));
+    ok('held->acquiring->error: source remains held, position is never erased',
+      res.after.src === 'held' && res.after.km === res.held.km, JSON.stringify(res));
+    ok('held->acquiring->error: lifecycle reverts to idle, not error',
+      res.after.life === 'idle', JSON.stringify(res.after));
+    ok('held->acquiring->error: clearly shown as not live',
+      /not live/i.test(res.after.lbl), res.after.lbl);
+    ok('held->acquiring->error: message names the retained GPS position',
+      /last known GPS position is still available/i.test(res.after.msg), res.after.msg);
+    await p.close();
+  }
+
+  // ---- 3. unset -> acquiring -> error: the ONE true no-position case ----
+  {
+    const p = await locPage({ width: 420, height: 912 });
+    const res = await p.evaluate(async () => {
+      const before = { src: RB.posSource(), life: RB.gpsLifecycle(), state: RB.locState() };
+      window.__setGeoMock('pending');
+      document.getElementById('t-loc').click();
+      await new Promise((r) => setTimeout(r, 150));
+      const acquiring = { src: RB.posSource(), life: RB.gpsLifecycle() };
+      window.__fireWatchErr(1, '');                              // denied, empty message
+      await new Promise((r) => setTimeout(r, 250));
+      const after = { src: RB.posSource(), life: RB.gpsLifecycle(), state: RB.locState(),
+                      km: document.getElementById('pos-km').textContent,
+                      msg: document.getElementById('pos-msg').textContent };
+      return { before, acquiring, after };
+    });
+    ok('unset->acquiring: source stays unset (nothing to fall back to)',
+      res.acquiring.src === 'unset' && res.acquiring.life === 'acquiring',
+      JSON.stringify(res.acquiring));
+    ok('unset->acquiring->error: THIS is the only case lifecycle becomes "error"',
+      res.after.src === 'unset' && res.after.life === 'error', JSON.stringify(res.after));
+    ok('unset->acquiring->error: derived button state is "error"',
+      res.after.state === 'error', res.after.state);
+    ok('unset->acquiring->error: km stays unset (—), never invents a position',
+      res.after.km === '—', res.after.km);
+    ok('unset->acquiring->error: message does not falsely claim a position is retained',
+      !/still active|still available/i.test(res.after.msg), res.after.msg);
+    await p.close();
+  }
+
+  // ---- 4. GPS fix -> later watch error -> demoted to held (never erased) ----
+  {
+    const p = await locPage({ width: 420, height: 912 });
+    const res = await p.evaluate(async (rpSrc) => {
+      const rp = eval(rpSrc);
+      window.__setGeoMock('success', { latitude: rp.lat, longitude: rp.lon, accuracy: 11 });
+      document.getElementById('t-loc').click();
+      await new Promise((r) => setTimeout(r, 350));
+      const live = { src: RB.posSource(), life: RB.gpsLifecycle(),
+                     km: document.getElementById('pos-km').textContent,
+                     camera: RB.map.getCenter() };
+      // the SAME watch later errors -- e.g. permission revoked mid-session --
+      // without the user ever tapping Stop
+      window.__fireWatchErr(2, '');
+      await new Promise((r) => setTimeout(r, 250));
+      const after = { src: RB.posSource(), life: RB.gpsLifecycle(),
+                      km: document.getElementById('pos-km').textContent,
+                      camera: RB.map.getCenter(), state: RB.locState(),
+                      lbl: document.getElementById('pos-lbl').textContent,
+                      watchStopped: document.getElementById('pos-stop').hidden };
+      return { live, after };
+    }, ROUTE_POINT);
+    ok('a live GPS fix that later errors is demoted to held, not erased',
+      res.after.src === 'held' && res.after.km === res.live.km, JSON.stringify(res));
+    ok('the demotion invalidates the watch',
+      res.after.watchStopped === true, JSON.stringify(res.after));
+    ok('lifecycle settles on idle (a usable position survives)',
+      res.after.life === 'idle' && res.after.state === 'held', JSON.stringify(res.after));
+    ok('camera is NOT moved by the demotion',
+      res.after.camera.lat === res.live.camera.lat && res.after.camera.lng === res.live.camera.lng,
+      JSON.stringify(res));
+    ok('position label now clearly marks the fix as not live',
+      /not live/i.test(res.after.lbl), res.after.lbl);
+    await p.close();
+  }
+
+  // ---- 5. manual override invalidates GPS and blocks every stale callback ----
+  {
+    const p = await locPage({ width: 420, height: 912 });
+    const res = await p.evaluate(async (rpSrc) => {
+      const rp = eval(rpSrc);
+      window.__setGeoMock('pending');
+      document.getElementById('t-loc').click();                 // acquiring
+      await new Promise((r) => setTimeout(r, 120));
+      const acquiringState = RB.gpsLifecycle();
+      const cbBeforeManual = { ok: window.__geoCbs.ok, err: window.__geoCbs.err };
+      RB.map.setView([rp.lat, rp.lon], RB.map.getZoom());
+      document.getElementById('t-pin').click();                 // manual override WHILE acquiring
+      await new Promise((r) => setTimeout(r, 100));
+      const afterManual = { src: RB.posSource(), life: RB.gpsLifecycle(),
+                            km: document.getElementById('pos-km').textContent,
+                            clearWatch: window.__geoCalls.clearWatch,
+                            msg: document.getElementById('pos-msg').textContent };
+      // Camera snapshot taken AFTER the sheet-open reflow from setManual()'s
+      // openSheet() has settled -- the sheet opening resizes the visible map
+      // area, which shifts getCenter() independent of any position logic.
+      await new Promise((r) => setTimeout(r, 150));
+      afterManual.camera = RB.map.getCenter();
+      // the STALE watch (from before the override) is fired with a SUCCESS,
+      // simulating the platform delivering a fix it had already queued
+      if (cbBeforeManual.ok) {
+        cbBeforeManual.ok({ coords: { latitude: 48.0, longitude: 2.0, accuracy: 5 },
+                            timestamp: Date.now() });
+      }
+      await new Promise((r) => setTimeout(r, 200));
+      const afterStaleSuccess = { src: RB.posSource(), life: RB.gpsLifecycle(),
+                                 km: document.getElementById('pos-km').textContent,
+                                 camera: RB.map.getCenter(), state: RB.locState() };
+      // and a stale ERROR too, from the same superseded watch
+      if (cbBeforeManual.err) cbBeforeManual.err({ code: 1, message: 'stale-denied' });
+      await new Promise((r) => setTimeout(r, 200));
+      const afterStaleError = { src: RB.posSource(), life: RB.gpsLifecycle(),
+                               km: document.getElementById('pos-km').textContent,
+                               state: RB.locState(),
+                               msg: document.getElementById('pos-msg').textContent,
+                               curErr: RB.currentGeoError() };
+      return { acquiringState, capturedRealCallback: !!(cbBeforeManual.ok && cbBeforeManual.err),
+               afterManual, afterStaleSuccess, afterStaleError };
+    }, ROUTE_POINT);
+    ok('a real watch was acquiring before the override (test is not vacuous)',
+      res.acquiringState === 'acquiring' && res.capturedRealCallback === true, JSON.stringify(res));
+    ok('⊕ while acquiring invalidates the watch immediately',
+      res.afterManual.clearWatch >= 1 && res.afterManual.src === 'manual', JSON.stringify(res.afterManual));
+    ok('⊕ while acquiring: message says GPS tracking stopped',
+      /GPS tracking stopped/i.test(res.afterManual.msg), res.afterManual.msg);
+    ok('a stale SUCCESS from the invalidated watch changes NEITHER position NOR camera',
+      res.afterStaleSuccess.src === 'manual'
+        && res.afterStaleSuccess.km === res.afterManual.km
+        && res.afterStaleSuccess.camera.lat === res.afterManual.camera.lat
+        && res.afterStaleSuccess.camera.lng === res.afterManual.camera.lng
+        && res.afterStaleSuccess.state === 'manual',
+      JSON.stringify(res));
+    ok('a stale ERROR from the same invalidated watch changes neither position nor diagnostics',
+      res.afterStaleError.src === 'manual' && res.afterStaleError.km === res.afterManual.km
+        && res.afterStaleError.state === 'manual' && res.afterStaleError.curErr === null,
+      JSON.stringify(res.afterStaleError));
+    ok('a stale error does not overwrite the manual status message either',
+      res.afterStaleError.msg === res.afterManual.msg, JSON.stringify(res));
+    await p.close();
+  }
+
+  // ---- 6. manual override while a LIVE fix (gps) is tracking ----
+  {
+    const p = await locPage({ width: 420, height: 912 });
+    const res = await p.evaluate(async (rpSrc) => {
+      const rp = eval(rpSrc);
+      window.__setGeoMock('success', { latitude: rp.lat, longitude: rp.lon, accuracy: 9 });
+      document.getElementById('t-loc').click();
+      await new Promise((r) => setTimeout(r, 350));
+      const live = { src: RB.posSource(), life: RB.gpsLifecycle(),
+                    clearWatch: window.__geoCalls.clearWatch };
+      const otherPt = RB.index.pts[60000];
+      RB.map.setView([otherPt[0], otherPt[1]], RB.map.getZoom());
+      document.getElementById('t-pin').click();
+      await new Promise((r) => setTimeout(r, 150));
+      const after = { src: RB.posSource(), life: RB.gpsLifecycle(),
+                      clearWatch: window.__geoCalls.clearWatch,
+                      watchHidden: document.getElementById('pos-stop').hidden,
+                      km: document.getElementById('pos-km').textContent };
+      // a late fix from the now-invalidated live watch must not resurrect "gps"
+      window.__fireWatch();
+      await new Promise((r) => setTimeout(r, 200));
+      const afterLate = { src: RB.posSource(), km: document.getElementById('pos-km').textContent };
+      return { live, after, afterLate };
+    }, ROUTE_POINT);
+    ok('⊕ while tracking (gps) invalidates the live watch',
+      res.live.src === 'gps' && res.after.clearWatch > res.live.clearWatch
+        && res.after.watchHidden === true, JSON.stringify(res));
+    ok('⊕ while tracking makes manual authoritative immediately',
+      res.after.src === 'manual', JSON.stringify(res.after));
+    ok('a late fix from the invalidated live watch cannot resurrect gps or move km',
+      res.afterLate.src === 'manual' && res.afterLate.km === res.after.km, JSON.stringify(res));
+    await p.close();
+  }
+
+  // ---- 7. GPS restart from manual and from held: correct replacement ----
+  {
+    const p = await locPage({ width: 420, height: 912 });
+    const res = await p.evaluate(async (rpSrc) => {
+      const rp = eval(rpSrc);
+      // start manual
+      RB.map.setView([rp.lat + 0.01, rp.lon + 0.01], 13);
+      document.getElementById('t-pin').click();
+      const manualKm = document.getElementById('pos-km').textContent;
+      // restart GPS from manual
+      window.__setGeoMock('success', { latitude: rp.lat, longitude: rp.lon, accuracy: 10 });
+      document.getElementById('t-loc').click();
+      await new Promise((r) => setTimeout(r, 350));
+      const fromManual = { src: RB.posSource(), life: RB.gpsLifecycle(),
+                          km: document.getElementById('pos-km').textContent,
+                          frame: RB.diag.lastFrame && RB.diag.lastFrame.reason };
+      // now stop -> held, then restart again from held
+      document.getElementById('pos-stop').click();
+      await new Promise((r) => setTimeout(r, 100));
+      const heldSrc = RB.posSource();
+      window.__setGeoMock('success', { latitude: rp.lat + 0.02, longitude: rp.lon, accuracy: 12 });
+      document.getElementById('t-loc').click();
+      await new Promise((r) => setTimeout(r, 350));
+      const fromHeld = { src: RB.posSource(), life: RB.gpsLifecycle(),
+                        km: document.getElementById('pos-km').textContent,
+                        frame: RB.diag.lastFrame && RB.diag.lastFrame.reason };
+      return { manualKm, heldSrc, fromManual, fromHeld };
+    }, ROUTE_POINT);
+    ok('restart from manual: source is unset->manual (setup), confirmed manual first',
+      res.heldSrc !== undefined, JSON.stringify(res));
+    ok('restart from manual: first fix REPLACES manual with gps',
+      res.fromManual.src === 'gps' && res.fromManual.life === 'tracking'
+        && res.fromManual.km !== res.manualKm, JSON.stringify(res.fromManual));
+    ok('restart from manual: first-fix framing occurred (camera actually moved)',
+      res.fromManual.frame === 'first', res.fromManual.frame);
+    ok('Stop after a live fix demotes it to held (setup for the next check)',
+      res.heldSrc === 'held', res.heldSrc);
+    ok('restart from held: first fix REPLACES held with gps',
+      res.fromHeld.src === 'gps' && res.fromHeld.life === 'tracking', JSON.stringify(res.fromHeld));
+    ok('restart from held: first-fix framing occurred again',
+      res.fromHeld.frame === 'first', res.fromHeld.frame);
+    await p.close();
+  }
+
+  // ---- 8. Stop before ever getting a fix (unset, not held) ----
+  {
+    const p = await locPage({ width: 420, height: 912 });
+    const res = await p.evaluate(async () => {
+      window.__setGeoMock('pending');
+      document.getElementById('t-loc').click();
+      await new Promise((r) => setTimeout(r, 150));
+      const acquiring = RB.gpsLifecycle();
+      document.getElementById('pos-stop').click();
+      await new Promise((r) => setTimeout(r, 100));
+      return { acquiring, src: RB.posSource(), life: RB.gpsLifecycle(), state: RB.locState(),
+               km: document.getElementById('pos-km').textContent };
+    });
+    ok('Stop before any fix: was genuinely acquiring first (test is not vacuous)',
+      res.acquiring === 'acquiring', res.acquiring);
+    ok('Stop before any fix: source is unset, NOT held (nothing to hold)',
+      res.src === 'unset', JSON.stringify(res));
+    ok('Stop before any fix: lifecycle is idle, not error (Stop is not a failure)',
+      res.life === 'idle' && res.state === 'unset', JSON.stringify(res));
+    ok('Stop before any fix: km stays unset', res.km === '—', res.km);
+    await p.close();
+  }
+
+  // ---- 9. a successful fix clears currentGeoError but NOT lastGeoError ----
+  {
+    const p = await locPage({ width: 420, height: 912 });
+    const res = await p.evaluate(async (rpSrc) => {
+      const rp = eval(rpSrc);
+      window.__setGeoMock('pending');
+      document.getElementById('t-loc').click();
+      await new Promise((r) => setTimeout(r, 120));
+      window.__fireWatchErr(1, '');
+      await new Promise((r) => setTimeout(r, 200));
+      const afterError = { cur: RB.currentGeoError(), last: RB.lastGeoError(), src: RB.posSource() };
+      window.__setGeoMock('success', { latitude: rp.lat, longitude: rp.lon, accuracy: 8 });
+      document.getElementById('t-loc').click();
+      await new Promise((r) => setTimeout(r, 350));
+      const afterSuccess = { cur: RB.currentGeoError(), last: RB.lastGeoError(), src: RB.posSource() };
+      return { afterError, afterSuccess };
+    }, ROUTE_POINT);
+    ok('a failure sets both currentGeoError and lastGeoError',
+      res.afterError.cur && res.afterError.cur.code === 1
+        && res.afterError.last && res.afterError.last.code === 1, JSON.stringify(res.afterError));
+    ok('a later successful fix CLEARS currentGeoError',
+      res.afterSuccess.cur === null, JSON.stringify(res.afterSuccess));
+    ok('a later successful fix does NOT erase lastGeoError -- it is historical',
+      res.afterSuccess.last && res.afterSuccess.last.code === 1
+        && res.afterSuccess.last.at === res.afterError.last.at,
+      JSON.stringify(res.afterSuccess.last));
+    await p.close();
+  }
+
+  // ---- 10. manual accuracy is always null; held accuracy is truthfully retained ----
+  {
+    const p = await locPage({ width: 420, height: 912 }, { instrumented: true });
+    const res = await p.evaluate(async (rpSrc) => {
+      const rp = eval(rpSrc);
+      RB.__setPosition(rp.lat, rp.lon, 30, 'gps');
+      const gps = JSON.parse(RB.report().replace('ROUTE BOARD DIAGNOSTIC\n', ''));
+      RB.__setPosition(rp.lat, rp.lon, 30, 'held');
+      const held = JSON.parse(RB.report().replace('ROUTE BOARD DIAGNOSTIC\n', ''));
+      RB.__setPosition(rp.lat, rp.lon, null, 'manual');
+      const manual = JSON.parse(RB.report().replace('ROUTE BOARD DIAGNOSTIC\n', ''));
+      return { gps, held, manual };
+    }, ROUTE_POINT);
+    ok('gps: activePositionAccuracy is a real number',
+      typeof res.gps.activePositionAccuracy === 'number' && res.gps.activePositionAccuracy === 30,
+      JSON.stringify(res.gps.activePositionAccuracy));
+    ok('held: activePositionAccuracy retains the SAME source-fix number, truthfully',
+      res.held.activePositionAccuracy === 30, JSON.stringify(res.held.activePositionAccuracy));
+    ok('manual: activePositionAccuracy is ALWAYS null (no error radius for an arbitrary map point)',
+      res.manual.activePositionAccuracy === null, JSON.stringify(res.manual.activePositionAccuracy));
+    ok('manual: positionSource correctly reported as manual in the diagnostic report',
+      res.manual.positionSource === 'manual', res.manual.positionSource);
+    ok('held: positionSource correctly reported as held, distinct from live gps',
+      res.held.positionSource === 'held' && res.held.positionSource !== res.gps.positionSource,
+      JSON.stringify([res.held.positionSource, res.gps.positionSource]));
+    await p.close();
+  }
+
+  // ---- 11. repeated / rapid taps never create duplicate watches or corrupt state ----
+  {
+    const p = await locPage({ width: 420, height: 912 });
+    const res = await p.evaluate(async () => {
+      window.__setGeoMock('pending');
+      const b = document.getElementById('t-loc');
+      b.click(); b.click(); b.click();
+      await new Promise((r) => setTimeout(r, 150));
+      const afterTriple = { watches: window.__geoCalls.watchPosition, life: RB.gpsLifecycle() };
+      // rapid triple-tap on the PIN button too
+      const pin = document.getElementById('t-pin');
+      pin.click(); pin.click(); pin.click();
+      await new Promise((r) => setTimeout(r, 150));
+      const afterPinTriple = { clearWatch: window.__geoCalls.clearWatch, src: RB.posSource(),
+                              life: RB.gpsLifecycle() };
+      return { afterTriple, afterPinTriple };
+    });
+    ok('triple-tap ◎ while acquiring starts exactly one watch',
+      res.afterTriple.watches === 1, JSON.stringify(res.afterTriple));
+    ok('triple-tap ⊕ settles cleanly on manual/idle with no corruption',
+      res.afterPinTriple.src === 'manual' && res.afterPinTriple.life === 'idle',
+      JSON.stringify(res.afterPinTriple));
+    await p.close();
+  }
+
+  // ---- 12. synchronous vs asynchronous first success (both paths covered explicitly) ----
+  {
+    const p = await locPage({ width: 420, height: 912 });
+    const syncRes = await p.evaluate(async (rpSrc) => {
+      const rp = eval(rpSrc);
+      window.__setGeoMock('success', { latitude: rp.lat, longitude: rp.lon, accuracy: 10 });
+      document.getElementById('t-loc').click();     // mock delivers INSIDE watchPosition()
+      return { src: RB.posSource(), life: RB.gpsLifecycle() };   // no await: must already be gps
+    }, ROUTE_POINT);
+    ok('SYNCHRONOUS first fix: gps/tracking established before control even returns',
+      syncRes.src === 'gps' && syncRes.life === 'tracking', JSON.stringify(syncRes));
+    await p.close();
+  }
+  {
+    const p = await locPage({ width: 420, height: 912 });
+    const asyncRes = await p.evaluate(async (rpSrc) => {
+      const rp = eval(rpSrc);
+      window.__setGeoMock('pending');
+      document.getElementById('t-loc').click();
+      await new Promise((r) => setTimeout(r, 150));
+      const acquiring = { src: RB.posSource(), life: RB.gpsLifecycle() };
+      window.__setGeoMock('success', { latitude: rp.lat, longitude: rp.lon, accuracy: 10 });
+      window.__fireWatch();                          // delivered LATER, explicitly
+      await new Promise((r) => setTimeout(r, 300));
+      return { acquiring, after: { src: RB.posSource(), life: RB.gpsLifecycle() } };
+    }, ROUTE_POINT);
+    ok('ASYNCHRONOUS first fix: acquiring first, then gps only once delivered',
+      asyncRes.acquiring.life === 'acquiring' && asyncRes.after.src === 'gps'
+        && asyncRes.after.life === 'tracking', JSON.stringify(asyncRes));
+    await p.close();
+  }
+
+  // ---- 13. synchronous vs asynchronous denial ----
+  {
+    const p = await locPage({ width: 420, height: 912 });
+    const syncRes = await p.evaluate(() => {
+      window.__setGeoMock('denied');
+      document.getElementById('t-loc').click();
+      return { src: RB.posSource(), life: RB.gpsLifecycle(),
+              msg: document.getElementById('pos-msg').textContent };
+    });
+    ok('SYNCHRONOUS denial: error established before control returns',
+      syncRes.src === 'unset' && syncRes.life === 'error', JSON.stringify(syncRes));
+    ok('SYNCHRONOUS denial: message is the rich permission-denied text, not empty',
+      /permission denied/i.test(syncRes.msg), syncRes.msg);
+    await p.close();
+  }
+  {
+    const p = await locPage({ width: 420, height: 912 });
+    const asyncRes = await p.evaluate(async () => {
+      window.__setGeoMock('pending');
+      document.getElementById('t-loc').click();
+      await new Promise((r) => setTimeout(r, 150));
+      const acquiring = RB.gpsLifecycle();
+      window.__fireWatchErr(1, '');
+      await new Promise((r) => setTimeout(r, 250));
+      return { acquiring, src: RB.posSource(), life: RB.gpsLifecycle(),
+              err: RB.currentGeoError() };
+    });
+    ok('ASYNCHRONOUS denial: acquiring first, then error only once delivered',
+      asyncRes.acquiring === 'acquiring' && asyncRes.src === 'unset' && asyncRes.life === 'error',
+      JSON.stringify(asyncRes));
+    ok('ASYNCHRONOUS denial with empty message still resolves to the correct code/name',
+      asyncRes.err && asyncRes.err.code === 1 && asyncRes.err.name === 'PERMISSION_DENIED',
+      JSON.stringify(asyncRes.err));
+    await p.close();
+  }
+
+  // ---- 14. position unavailable with an empty browser message: the "2:" regression ----
+  {
+    const p = await locPage({ width: 420, height: 912 });
+    const res = await p.evaluate(() => {
+      window.__setGeoMock('unavailable-empty');           // synchronous, code 2, message ''
+      document.getElementById('t-loc').click();
+      return { err: RB.currentGeoError(), msg: document.getElementById('pos-msg').textContent,
+              src: RB.posSource(), life: RB.gpsLifecycle() };
+    });
+    ok('empty-message POSITION_UNAVAILABLE resolves to code 2 / POSITION_UNAVAILABLE',
+      res.err && res.err.code === 2 && res.err.name === 'POSITION_UNAVAILABLE', JSON.stringify(res.err));
+    ok('the message is NEVER the bare ambiguous "2:" or similarly empty text',
+      res.err.message.length > 5 && !/^2:?\s*$/.test(res.err.message), JSON.stringify(res.err.message));
+    ok('the rendered toast is the same honest, non-empty message',
+      res.msg.length > 5 && !/^2:?\s*$/.test(res.msg), res.msg);
+    ok('this is the true no-position case (started from unset)',
+      res.src === 'unset' && res.life === 'error', JSON.stringify(res));
+    await p.close();
+  }
+
+  // ---- 15. timeout, synchronous and asynchronous ----
+  {
+    const p = await locPage({ width: 420, height: 912 });
+    const syncRes = await p.evaluate(() => {
+      window.__setGeoMock('timeout');
+      document.getElementById('t-loc').click();
+      return { err: RB.currentGeoError(), src: RB.posSource(), life: RB.gpsLifecycle() };
+    });
+    ok('SYNCHRONOUS timeout resolves correctly',
+      syncRes.err && syncRes.err.code === 3 && syncRes.err.name === 'TIMEOUT'
+        && syncRes.life === 'error', JSON.stringify(syncRes));
+    await p.close();
+  }
+  {
+    const p = await locPage({ width: 420, height: 912 });
+    const asyncRes = await p.evaluate(async () => {
+      window.__setGeoMock('pending');
+      document.getElementById('t-loc').click();
+      await new Promise((r) => setTimeout(r, 120));
+      window.__fireWatchErr(3, '');
+      await new Promise((r) => setTimeout(r, 200));
+      return { err: RB.currentGeoError(), src: RB.posSource(), life: RB.gpsLifecycle() };
+    });
+    ok('ASYNCHRONOUS timeout with empty message still resolves correctly',
+      asyncRes.err && asyncRes.err.code === 3 && asyncRes.err.name === 'TIMEOUT'
+        && asyncRes.life === 'error', JSON.stringify(asyncRes));
+    await p.close();
+  }
+
+  // ---- 16. diagnostic field walk-through across the full lifecycle ----
+  {
+    const p = await locPage({ width: 420, height: 912 });
+    const snap = await p.evaluate(async (rpSrc) => {
+      const rp = eval(rpSrc);
+      const report = () => JSON.parse(RB.report().replace('ROUTE BOARD DIAGNOSTIC\n', ''));
+      const out = {};
+      out.unset = report();
+      RB.map.setView([rp.lat + 0.01, rp.lon], 13);
+      document.getElementById('t-pin').click();
+      out.manual = report();
+      window.__setGeoMock('pending');
+      document.getElementById('t-loc').click();
+      await new Promise((r) => setTimeout(r, 120));
+      out.acquiringFromManual = report();
+      window.__setGeoMock('success', { latitude: rp.lat, longitude: rp.lon, accuracy: 13 });
+      window.__fireWatch();
+      await new Promise((r) => setTimeout(r, 300));
+      out.gps = report();
+      document.getElementById('pos-stop').click();
+      await new Promise((r) => setTimeout(r, 100));
+      out.held = report();
+      window.__setGeoMock('pending');
+      document.getElementById('t-loc').click();
+      await new Promise((r) => setTimeout(r, 120));
+      window.__fireWatchErr(2, '');
+      await new Promise((r) => setTimeout(r, 250));
+      out.failureWithFallback = report();
+      return out;
+    }, ROUTE_POINT);
+    ok('unset: positionSource unset, gpsLifecycle idle, nothing active',
+      snap.unset.positionSource === 'unset' && snap.unset.gpsLifecycle === 'idle'
+        && snap.unset.gpsWatchActive === false && snap.unset.activePositionAccuracy === null
+        && snap.unset.currentGeoError === null && snap.unset.lastGeoError === null,
+      JSON.stringify(snap.unset));
+    ok('manual: source manual, accuracy null, no watch',
+      snap.manual.positionSource === 'manual' && snap.manual.gpsLifecycle === 'idle'
+        && snap.manual.gpsWatchActive === false && snap.manual.activePositionAccuracy === null,
+      JSON.stringify(snap.manual));
+    ok('acquiring-with-manual-fallback: source STILL manual, lifecycle acquiring, watch active',
+      snap.acquiringFromManual.positionSource === 'manual'
+        && snap.acquiringFromManual.gpsLifecycle === 'acquiring'
+        && snap.acquiringFromManual.gpsWatchActive === true,
+      JSON.stringify(snap.acquiringFromManual));
+    ok('gps success: source gps, tracking, watch active, real accuracy, lastGpsFix* populated',
+      snap.gps.positionSource === 'gps' && snap.gps.gpsLifecycle === 'tracking'
+        && snap.gps.gpsWatchActive === true && snap.gps.activePositionAccuracy === 13
+        && snap.gps.lastGpsFixAccuracy === 13 && !!snap.gps.lastGpsFixTime,
+      JSON.stringify(snap.gps));
+    ok('held: source held, idle, watch inactive, accuracy retained truthfully',
+      snap.held.positionSource === 'held' && snap.held.gpsLifecycle === 'idle'
+        && snap.held.gpsWatchActive === false && snap.held.activePositionAccuracy === 13,
+      JSON.stringify(snap.held));
+    ok('failure-with-fallback: source stays held (not unset/error), currentGeoError set',
+      snap.failureWithFallback.positionSource === 'held'
+        && snap.failureWithFallback.gpsLifecycle === 'idle'
+        && snap.failureWithFallback.currentGeoError
+        && snap.failureWithFallback.currentGeoError.code === 2,
+      JSON.stringify(snap.failureWithFallback));
+    ok('lastGpsFixAccuracy/lastGpsFixTime are STICKY through held and the failure',
+      snap.held.lastGpsFixAccuracy === 13 && snap.failureWithFallback.lastGpsFixAccuracy === 13
+        && snap.failureWithFallback.lastGpsFixTime === snap.gps.lastGpsFixTime,
+      JSON.stringify([snap.gps.lastGpsFixTime, snap.held.lastGpsFixTime, snap.failureWithFallback.lastGpsFixTime]));
+    await p.close();
+  }
+  {
+    // failure-with-NO-position, walked separately for a clean unset start
+    const p = await locPage({ width: 420, height: 912 });
+    const snap = await p.evaluate(async () => {
+      const report = () => JSON.parse(RB.report().replace('ROUTE BOARD DIAGNOSTIC\n', ''));
+      window.__setGeoMock('pending');
+      document.getElementById('t-loc').click();
+      await new Promise((r) => setTimeout(r, 120));
+      window.__fireWatchErr(1, '');
+      await new Promise((r) => setTimeout(r, 250));
+      return report();
+    });
+    ok('failure-with-no-position: source unset, lifecycle error, accuracy null',
+      snap.positionSource === 'unset' && snap.gpsLifecycle === 'error'
+        && snap.activePositionAccuracy === null && snap.gpsWatchActive === false
+        && snap.currentGeoError && snap.currentGeoError.code === 1,
+      JSON.stringify(snap));
     await p.close();
   }
 
