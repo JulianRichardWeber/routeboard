@@ -264,7 +264,7 @@ async function main() {
     args: ['--no-sandbox', '--disable-dev-shm-usage', '--allow-insecure-localhost'],
   });
 
-  async function newPage(vp, mobile) {
+  async function newPage(vp, mobile, options = {}) {
     const p = await browser.newPage();
     await p.setViewport({ ...vp, isMobile: mobile, hasTouch: mobile, deviceScaleFactor: mobile ? 3 : 1 });
     if (mobile) {
@@ -279,7 +279,25 @@ async function main() {
       if (!/Failed to load resource|net::ERR|favicon/i.test(t)) errs.push('CONSOLE ' + t.slice(0, 160));
     });
     await p.setRequestInterception(true);
-    p.on('request', (r) => (/tile|arcgis|opentopomap|cyclosm/.test(r.url()) ? r.abort() : r.continue()));
+    p.on('request', (r) => {
+      if (options.darkStyle && /^https:\/\/tiles\.openfreemap\.org\/styles\/dark\/?(?:\?.*)?$/.test(r.url())) {
+        r.respond({ status: 200, contentType: 'application/json',
+          headers: { 'Access-Control-Allow-Origin': '*' }, body: JSON.stringify({
+          version: 8,
+          name: 'Route Board test dark',
+          sources: {},
+          layers: [{ id: 'background', type: 'background', paint: { 'background-color': '#101714' } }]
+        }) });
+      } else if (options.cyclingTile
+          && /tile-cyclosm\.openstreetmap\.fr\/cyclosm\/.+\.png/.test(r.url())) {
+        // A valid 1x1 PNG proves that only the dark provider failed and that
+        // the Cycling fallback itself can reach ready state.
+        r.respond({ status: 200, contentType: 'image/png', body: Buffer.from(
+          'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScL+WQAAAABJRU5ErkJggg==',
+          'base64') });
+      } else if (/tile|arcgis|opentopomap|cyclosm/.test(r.url())) r.abort();
+      else r.continue();
+    });
     p.on('requestfailed', (r) => {
       const u = r.url();
       if (!/tile|arcgis|opentopomap|cyclosm|favicon|apple-touch/i.test(u)) errs.push('REQFAIL ' + u.slice(0, 110));
@@ -748,12 +766,39 @@ async function main() {
     ok(vpName + ': position km is populated from the real projection',
       /km \d/.test(res.posKm) && res.posKm !== 'km 0.0', res.posKm);
 
-    // a SECOND update must move the marker but not steal the camera
-    const second = await p.evaluate(async (rpSrc) => {
+    // With follow active, a later fix moves the camera but keeps zoom stable.
+    const following = await p.evaluate(async (rpSrc) => {
       const rp = eval(rpSrc);
       const cBefore = RB.map.getCenter(), zBefore = RB.map.getZoom();
+      window.__setGeoMock('success',
+        { latitude: rp.lat + 0.0018, longitude: rp.lon + 0.0018,
+          accuracy: 12, heading: 58, speed: 6 });
+      window.__fireWatch();
+      await new Promise((r) => setTimeout(r, 500));
+      const cAfter = RB.map.getCenter(), follow = RB.followState();
+      return {
+        moved: Math.round(cBefore.distanceTo(cAfter)),
+        zoomStable: RB.map.getZoom() === zBefore,
+        active: follow.active,
+        updates: follow.updates,
+        heading: follow.heading,
+      };
+    }, ROUTE_POINT);
+    ok(vpName + ': a later GPS fix advances the live-follow camera',
+      following.moved > 25 && following.active && following.updates >= 1,
+      JSON.stringify(following));
+    ok(vpName + ': live-follow keeps zoom stable', following.zoomStable,
+      JSON.stringify(following));
+    ok(vpName + ': GPS heading is retained for the direction indicator',
+      following.heading === 58, JSON.stringify(following));
+
+    // After a deliberate user pan, later updates move only the marker until ◎.
+    const second = await p.evaluate(async (rpSrc) => {
+      const rp = eval(rpSrc);
+      const zBefore = RB.map.getZoom();
       // pan away deliberately, as a rider inspecting the area ahead would
       RB.map.panBy([160, 120], { animate: false });
+      RB.map.fire('dragstart');
       const cPanned = RB.map.getCenter();
       const markerBefore = RB.diag.lastFrame;
       // next GPS update, slightly moved
@@ -766,10 +811,14 @@ async function main() {
         panDrift: Math.round(cPanned.distanceTo(cAfter)),
         zoomStable: RB.map.getZoom() === zBefore,
         frameUnchanged: JSON.stringify(RB.diag.lastFrame) === JSON.stringify(markerBefore),
+        follow: RB.followState(),
         km: document.getElementById('pos-km').textContent,
       };
     }, ROUTE_POINT);
-    ok(vpName + ': a later GPS update does NOT steal the camera',
+    ok(vpName + ': manual pan pauses follow without stopping GPS',
+      !second.follow.active && second.follow.pausedByUser,
+      JSON.stringify(second.follow));
+    ok(vpName + ': a later GPS update does NOT steal a manually panned camera',
       second.panDrift < 5 && second.zoomStable,
       JSON.stringify(second));
     ok(vpName + ': no re-framing occurred on the later update',
@@ -790,6 +839,7 @@ async function main() {
         stopVisible: !document.getElementById('pos-stop').hidden,
         clearWatchCalls: window.__geoCalls.clearWatch,
         reason: RB.diag.lastFrame && RB.diag.lastFrame.reason,
+        follow: RB.followState(),
       };
     });
     ok(vpName + ': tapping the button while tracking recentres the map',
@@ -797,6 +847,8 @@ async function main() {
     ok(vpName + ': tapping while tracking does NOT stop the watch',
       re.stillTracking && re.stopVisible && re.clearWatchCalls === 0,
       JSON.stringify(re));
+    ok(vpName + ': tapping ◎ resumes live follow after a manual pan',
+      re.follow.active && !re.follow.pausedByUser, JSON.stringify(re.follow));
     ok(vpName + ': recentre is recorded as a recentre, not a first framing',
       re.reason === 'recentre', String(re.reason));
 
@@ -1691,7 +1743,7 @@ async function main() {
       await new Promise((r) => setTimeout(r, 120));
       const acquiringState = RB.gpsLifecycle();
       const cbBeforeManual = { ok: window.__geoCbs.ok, err: window.__geoCbs.err };
-      RB.map.setView([rp.lat, rp.lon], RB.map.getZoom());
+      RB.map.setView([rp.lat, rp.lon], RB.map.getZoom(), { animate: false });
       document.getElementById('t-pin').click();                 // manual override WHILE acquiring
       await new Promise((r) => setTimeout(r, 100));
       const afterManual = { src: RB.posSource(), life: RB.gpsLifecycle(),
@@ -3456,7 +3508,8 @@ async function main() {
       try {
         if (window.name === 'rb-clean') return;
         window.name = 'rb-clean';
-        ['routeboard:theme', 'routeboard:wakeLock', 'routeboard:categoryPrefs']
+        ['routeboard:theme', 'routeboard:wakeLock', 'routeboard:categoryPrefs',
+         'routeboard:basemap']
           .forEach(function (k) { try { localStorage.removeItem(k); } catch (e) {} });
       } catch (e) {}
     })();
@@ -4593,7 +4646,7 @@ async function main() {
     ok('13.1 the release overview shows the real build marker from the document',
       r.build && r.build.length === 12 && r.text.indexOf(r.build) >= 0, r.build);
     ok('13.1 the release name is shown and matches the source constant',
-      r.text.indexOf(r.name) >= 0 && r.name === 'Release C', r.name);
+      r.text.indexOf(r.name) >= 0 && r.name === 'Release D', r.name);
     ok('13.2 the overview carries a feature summary, what is new, ownership and limitations',
       r.headings.length === 4 && r.items >= 15, JSON.stringify(r.headings) + ' items=' + r.items);
 
@@ -4611,8 +4664,10 @@ async function main() {
     ok('13.3 summarises GPS/Manual ownership, category persistence and sheet gestures',
       /manual position stops tracking/i.test(r.text) && /categories you show is remembered/i.test(r.text)
       && /bottom sheet can be dragged/i.test(r.text), 'missing');
-    ok('13.3 summarises the theme and screen-awake capabilities',
-      /Light, dark and system themes/i.test(r.text) && /keep the screen awake while GPS is tracking/i.test(r.text), 'missing');
+    ok('13.3 summarises theme, dark basemap, live follow and screen-awake capabilities',
+      /Light, dark and system themes/i.test(r.text) && /true dark vector basemap/i.test(r.text)
+      && /GPS now follows your progress/i.test(r.text) && /pause only the camera/i.test(r.text)
+      && /keep the screen awake while GPS is tracking/i.test(r.text), 'missing');
 
     // no private or development content
     const forbidden = /booking (reference|ref)\b|ferry booking|reservation number|itinerary|TODO|FIXME|localStorage|checkpoint|CP\d|puppeteer|sentinel/i;
@@ -4620,12 +4675,12 @@ async function main() {
       !forbidden.test(r.text), (r.text.match(forbidden) || [''])[0]);
     ok('13.4 the overview exposes no test-only control',
       (await p.evaluate(() => !document.querySelector('#release button, #release input'))) === true, 'control found');
-    ok('13.4 CP5 exposes no new production mutation hooks',
+    ok('13.4 the release overview exposes no production mutation hooks',
       (await p.evaluate(() => typeof RB.redrawProfile === 'undefined'
         && typeof RB.setTheme === 'undefined' && typeof RB.setWakeLock === 'undefined')) === true,
       'mutation hook found');
     ok('13.4 mutating a release snapshot cannot alter production release state',
-      (await p.evaluate(() => { const x = RB.release(); x.name = 'tampered'; return RB.release().name; })) === 'Release C',
+      (await p.evaluate(() => { const x = RB.release(); x.name = 'tampered'; return RB.release().name; })) === 'Release D',
       'release state was mutable');
 
     // staleness guards
@@ -4636,7 +4691,7 @@ async function main() {
     ok('13.5 the release information exists in exactly one source constant',
       (js.match(/const RELEASE = \{/g) || []).length === 1, 'duplicated');
     ok('13.5 the rendered release name comes from that constant, not duplicated prose',
-      (js.match(/name: "Release C"/g) || []).length === 1, 'duplicated');
+      (js.match(/name: "Release D"/g) || []).length === 1, 'duplicated');
     const d = JSON.parse((await p.evaluate(() => RB.report())).split('\n').slice(1).join('\n'));
     ok('13.5 diagnostics report the same release name that is rendered',
       d.release === r.name && d.build === r.build, d.release + '/' + d.build);
@@ -4654,6 +4709,290 @@ async function main() {
     ok('13.6 the overview text is at least 13px on mobile', a11y.fontPx >= 13, String(a11y.fontPx));
     ok('13.6 no page errors on the Info tab', p._errs.length === 0, p._errs.join(' | '));
     await p.close();
+  }
+
+  /* ===================== 14. CP6: dark basemap + ride-follow ===================== */
+  {
+    const BKEY = 'routeboard:basemap';
+
+    async function basemapPage(options = {}) {
+      const p = await newPage({ width: 420, height: 844 }, true,
+        { darkStyle: options.darkStyle !== false,
+          cyclingTile: !!options.cyclingTile });
+      await p.evaluateOnNewDocument(RESET_PREFS);
+      if (options.seed !== undefined) {
+        await p.evaluateOnNewDocument((seed) => {
+          localStorage.setItem('routeboard:basemap', seed);
+        }, options.seed);
+      }
+      await p.emulateMediaFeatures([{
+        name: 'prefers-color-scheme', value: options.theme || 'dark'
+      }]);
+      await p.goto(URL, { waitUntil: 'networkidle2', timeout: 60000 });
+      await new Promise((r) => setTimeout(r, options.wait || 1800));
+      return p;
+    }
+
+    // 14.1 Auto follows the resolved dark appearance and uses the REAL
+    // vendored MapLibre layer (the remote style is deterministic test data).
+    {
+      const p = await basemapPage();
+      const s = await p.evaluate(() => ({
+        state: RB.basemapState(),
+        theme: RB.themeState(),
+        autoText: document.querySelector('#basemaps [data-basemap-preference="auto"]').textContent,
+        current: document.querySelector('#basemaps [aria-current="true"]').dataset.basemapPreference,
+        gl: !!document.querySelector('.maplibregl-canvas'),
+        attribution: document.querySelector('.leaflet-control-attribution').textContent,
+      }));
+      ok('14.1 System/Dark automatically selects the real dark basemap',
+        s.theme.resolved === 'dark' && s.state.preference === 'auto'
+        && s.state.resolved === 'dark', JSON.stringify(s));
+      ok('14.1 the vendored MapLibre renderer actually creates its canvas', s.gl, JSON.stringify(s));
+      ok('14.1 the deterministic dark style reaches ready state', s.state.ready === true, JSON.stringify(s.state));
+      ok('14.1 Auto is the one selected preference and names its resolved map',
+        s.current === 'auto' && /Dark \(OpenFreeMap\)/.test(s.autoText), JSON.stringify(s));
+      ok('14.1 dark-map attribution credits OpenFreeMap, OpenMapTiles and OpenStreetMap',
+        /OpenFreeMap/.test(s.attribution) && /OpenMapTiles/.test(s.attribution)
+        && /OpenStreetMap/.test(s.attribution), s.attribution);
+      ok('14.1 no page errors while rendering the dark vector map',
+        p._errs.length === 0, p._errs.join(' | '));
+      await p.close();
+    }
+
+    // 14.2 Explicit basemap choice always wins over appearance changes.
+    {
+      const p = await basemapPage();
+      const s = await p.evaluate(async () => {
+        document.getElementById('t-layers').click();
+        document.querySelector('#basemaps [data-basemap-preference="cycling"]').click();
+        const afterChoice = RB.basemapState();
+        document.querySelector('#themectl input[value="light"]').click();
+        document.querySelector('#themectl input[value="dark"]').click();
+        await new Promise((r) => setTimeout(r, 100));
+        return { afterChoice, afterThemes: RB.basemapState(), stored: localStorage.getItem('routeboard:basemap') };
+      });
+      ok('14.2 an explicit Cycling choice is applied immediately',
+        s.afterChoice.preference === 'cycling' && s.afterChoice.resolved === 'cycling', JSON.stringify(s));
+      ok('14.2 Light/Dark changes never override an explicit basemap',
+        s.afterThemes.preference === 'cycling' && s.afterThemes.resolved === 'cycling', JSON.stringify(s));
+      ok('14.2 the explicit basemap preference is versioned and persisted',
+        JSON.parse(s.stored).v === 1 && JSON.parse(s.stored).basemap === 'cycling', s.stored);
+      await p.close();
+    }
+
+    // 14.3 Auto is persisted deliberately and follows later theme changes.
+    {
+      const p = await basemapPage();
+      const s = await p.evaluate(async () => {
+        document.getElementById('t-layers').click();
+        document.querySelector('#basemaps [data-basemap-preference="cycling"]').click();
+        document.getElementById('t-layers').click();
+        document.querySelector('#basemaps [data-basemap-preference="auto"]').click();
+        const dark = RB.basemapState();
+        document.querySelector('#themectl input[value="light"]').click();
+        await new Promise((r) => setTimeout(r, 100));
+        return { dark, light: RB.basemapState(), stored: localStorage.getItem('routeboard:basemap') };
+      });
+      ok('14.3 choosing Auto restores dark under a dark appearance',
+        s.dark.preference === 'auto' && s.dark.resolved === 'dark', JSON.stringify(s));
+      ok('14.3 Auto switches back to Cycling when appearance resolves Light',
+        s.light.preference === 'auto' && s.light.resolved === 'cycling', JSON.stringify(s));
+      ok('14.3 the stored preference remains Auto rather than a transient resolved id',
+        JSON.parse(s.stored).basemap === 'auto', s.stored);
+      await p.close();
+    }
+
+    // 14.4 Bad saved state fails safe to Auto; storage is independent.
+    {
+      const p = await basemapPage({ seed: '{bad json' });
+      const d = JSON.parse((await p.evaluate(() => RB.report())).split('\n').slice(1).join('\n'));
+      ok('14.4 malformed basemap storage falls back to Auto without blocking startup',
+        d.basemapPreference === 'auto' && d.basemapPreferenceSource === 'fallback'
+        && d.basemapId === 'dark', JSON.stringify(d));
+      ok('14.4 basemap diagnostics use their own versioned storage fields',
+        d.basemapPreferenceSchemaVersion === 1 && 'basemapPreferenceStorageError' in d,
+        JSON.stringify(d));
+      await p.close();
+    }
+
+    // 14.5 Provider/style failure falls back; the user's Auto preference is
+    // retained so a later healthy session can try dark again.
+    {
+      const p = await basemapPage({ darkStyle: false, cyclingTile: true, wait: 5600 });
+      const s = await p.evaluate(() => RB.basemapState());
+      ok('14.5 a failed dark provider automatically falls back to Cycling',
+        s.preference === 'auto' && s.resolved === 'cycling'
+        && s.fallback === 'dark→cycling', JSON.stringify(s));
+      ok('14.5 fallback does not corrupt or replace the rider preference',
+        s.preference === 'auto', JSON.stringify(s));
+      await p.close();
+    }
+
+    // 14.6 Local assets and build wiring: no runtime JavaScript CDN.
+    const indexHtml = readFileSync(join(HERE, 'src', 'index.html'), 'utf8');
+    const buildPy = readFileSync(join(HERE, 'build.py'), 'utf8');
+    ok('14.6 MapLibre and the Leaflet adapter are referenced as local assets only',
+      /src="maplibre-gl\.js"/.test(indexHtml)
+      && /src="leaflet-maplibre-gl\.js"/.test(indexHtml)
+      && !/unpkg|jsdelivr|cdnjs/.test(indexHtml), 'index wiring');
+    ok('14.6 both vendor licences are retained',
+      existsSync(join(HERE, 'src', 'maplibre-LICENSE.txt'))
+      && existsSync(join(HERE, 'src', 'leaflet-maplibre-LICENSE.txt')), 'licence missing');
+    ok('14.6 the build versions and precaches every dark-map runtime asset',
+      /"maplibre-gl\.js"/.test(buildPy) && /"maplibre-gl\.css"/.test(buildPy)
+      && /"leaflet-maplibre-gl\.js"/.test(buildPy), 'build asset list');
+
+    // 14.7 Real mobile touch pan pauses only the camera, not GPS; ◎ resumes.
+    {
+      const p = await locPage({ width: 420, height: 844 });
+      await p.evaluate((rpSrc) => {
+        const rp = eval(rpSrc);
+        window.__setGeoMock('success', {
+          latitude: rp.lat, longitude: rp.lon, accuracy: 10, heading: 72, speed: 6
+        });
+        document.getElementById('t-loc').click();
+      }, ROUTE_POINT);
+      await new Promise((r) => setTimeout(r, 350));
+      await p.touchscreen.touchStart(180, 190);
+      await p.touchscreen.touchMove(250, 235);
+      await p.touchscreen.touchEnd();
+      await new Promise((r) => setTimeout(r, 250));
+      const paused = await p.evaluate(async (rpSrc) => {
+        const rp = eval(rpSrc), before = RB.map.getCenter();
+        window.__setGeoMock('success', {
+          latitude: rp.lat + 0.002, longitude: rp.lon + 0.002,
+          accuracy: 10, heading: 75, speed: 6
+        });
+        window.__fireWatch();
+        await new Promise((r) => setTimeout(r, 450));
+        const after = RB.map.getCenter();
+        return { follow: RB.followState(), life: RB.gpsLifecycle(),
+          cameraDrift: Math.round(before.distanceTo(after)),
+          label: document.getElementById('t-loc').getAttribute('aria-label') };
+      }, ROUTE_POINT);
+      ok('14.7 a real touch pan pauses map follow',
+        !paused.follow.active && paused.follow.pausedByUser, JSON.stringify(paused));
+      ok('14.7 GPS stays live while follow is paused',
+        paused.life === 'tracking' && /GPS live/.test(paused.label), JSON.stringify(paused));
+      ok('14.7 later fixes do not steal the manually panned camera',
+        paused.cameraDrift < 8, JSON.stringify(paused));
+      const resumed = await p.evaluate(async () => {
+        const before = RB.map.getCenter();
+        document.getElementById('t-loc').click();
+        await new Promise((r) => setTimeout(r, 550));
+        return { follow: RB.followState(), life: RB.gpsLifecycle(),
+          moved: Math.round(before.distanceTo(RB.map.getCenter())),
+          clears: window.__geoCalls.clearWatch };
+      });
+      ok('14.7 tapping ◎ recentres and resumes follow',
+        resumed.follow.active && !resumed.follow.pausedByUser && resumed.moved > 20,
+        JSON.stringify(resumed));
+      ok('14.7 resuming follow never restarts or stops the GPS watch',
+        resumed.life === 'tracking' && resumed.clears === 0, JSON.stringify(resumed));
+      ok('14.7 no page errors during real touch follow interaction',
+        p._errs.length === 0, p._errs.join(' | '));
+      await p.close();
+    }
+
+    // 14.8 A user pan while the first fix is pending prevents first-fix theft.
+    {
+      const p = await locPage({ width: 420, height: 844 });
+      await p.evaluate(() => {
+        window.__setGeoMock('pending', {});
+        document.getElementById('t-loc').click();
+      });
+      await p.touchscreen.touchStart(180, 190);
+      await p.touchscreen.touchMove(260, 230);
+      await p.touchscreen.touchEnd();
+      await new Promise((r) => setTimeout(r, 200));
+      const s = await p.evaluate(async (rpSrc) => {
+        const rp = eval(rpSrc), before = RB.map.getCenter();
+        window.__setGeoMock('success', { latitude: rp.lat, longitude: rp.lon, accuracy: 12 });
+        window.__fireWatch();
+        await new Promise((r) => setTimeout(r, 400));
+        return { drift: Math.round(before.distanceTo(RB.map.getCenter())),
+          life: RB.gpsLifecycle(), follow: RB.followState(), km: JSON.parse(RB.report().split('\n').slice(1).join('\n')).positionKm };
+      }, ROUTE_POINT);
+      ok('14.8 panning while acquiring pauses the pending follow intent',
+        !s.follow.active && s.follow.pausedByUser, JSON.stringify(s));
+      ok('14.8 the first fix becomes authoritative without stealing that camera',
+        s.life === 'tracking' && s.km != null && s.drift < 8, JSON.stringify(s));
+      await p.close();
+    }
+
+    // 14.9 Stop and manual takeover clear follow; stale callbacks cannot revive it.
+    {
+      const p = await locPage({ width: 420, height: 844 });
+      const s = await p.evaluate(async (rpSrc) => {
+        const rp = eval(rpSrc);
+        window.__setGeoMock('success', { latitude: rp.lat, longitude: rp.lon, accuracy: 9 });
+        document.getElementById('t-loc').click();
+        const stale = window.__geoCbs.ok;
+        document.getElementById('pos-stop').click();
+        stale(window.__mkPos());
+        await new Promise((r) => setTimeout(r, 100));
+        const stopped = { follow: RB.followState(), life: RB.gpsLifecycle() };
+        document.getElementById('t-loc').click();
+        window.__setGeoMock('success', { latitude: rp.lat, longitude: rp.lon, accuracy: 9 });
+        window.__fireWatch();
+        document.getElementById('t-pin').click();
+        return { stopped, manual: { follow: RB.followState(), source: RB.posSource(), life: RB.gpsLifecycle() } };
+      }, ROUTE_POINT);
+      ok('14.9 Stop GPS clears follow and a stale callback cannot revive it',
+        !s.stopped.follow.active && !s.stopped.follow.pausedByUser && s.stopped.life === 'idle',
+        JSON.stringify(s));
+      ok('14.9 manual takeover also clears follow and remains authoritative',
+        !s.manual.follow.active && s.manual.source === 'manual' && s.manual.life === 'idle',
+        JSON.stringify(s));
+      await p.close();
+    }
+
+    // 14.10 Heading is truthful and optional; reduced motion also governs follow.
+    {
+      const p = await locPage({ width: 420, height: 844 }, { reducedMotion: true });
+      const s = await p.evaluate(async (rpSrc) => {
+        const rp = eval(rpSrc);
+        window.__setGeoMock('success', {
+          latitude: rp.lat, longitude: rp.lon, accuracy: 8, heading: 123, speed: 7
+        });
+        document.getElementById('t-loc').click();
+        const headingVisible = RB.followState().headingVisible;
+        window.__setGeoMock('success', {
+          latitude: rp.lat + 0.002, longitude: rp.lon + 0.002, accuracy: 8,
+          heading: null, speed: null
+        });
+        window.__fireWatch();
+        await new Promise((r) => setTimeout(r, 100));
+        const path = document.querySelector('.rb-heading');
+        return { headingVisible, heading: RB.followState().heading,
+          headingPath: path ? path.getAttribute('d') : null,
+          last: RB.followState().last, zoom: RB.map.getZoom() };
+      }, ROUTE_POINT);
+      ok('14.10 a valid device heading renders the direction indicator', s.headingVisible, JSON.stringify(s));
+      ok('14.10 a missing heading is reported null and hides stale direction geometry',
+        s.heading === null && !s.headingPath, JSON.stringify(s));
+      ok('14.10 reduced motion makes later follow corrections non-animated',
+        s.last && s.last.animated === false, JSON.stringify(s.last));
+      await p.close();
+    }
+
+    // 14.11 Diagnostics and API surface remain honest and read-only.
+    {
+      const p = await locPage({ width: 420, height: 844 });
+      const s = await p.evaluate(() => {
+        const d = JSON.parse(RB.report().split('\n').slice(1).join('\n'));
+        return { d, noMutation: typeof RB.setFollow === 'undefined'
+          && typeof RB.setBasemap === 'undefined' && typeof RB.chooseBasemap === 'undefined' };
+      });
+      ok('14.11 diagnostics separate basemap preference from its resolved layer',
+        s.d.basemapPreference === 'auto' && typeof s.d.basemapId === 'string', JSON.stringify(s.d));
+      ok('14.11 diagnostics separate GPS tracking from camera follow',
+        s.d.gpsLifecycle === 'idle' && s.d.followActive === false
+        && s.d.followPausedByUser === false, JSON.stringify(s.d));
+      ok('14.11 CP6 exposes no production mutation hooks', s.noMutation, 'mutation hook found');
+      await p.close();
+    }
   }
 
   await browser.close();

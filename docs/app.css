@@ -111,6 +111,8 @@ body.notiles .leaflet-container{background:
 #t-loc[data-state="acquiring"]{background:var(--gps);color:var(--on-accent);border-color:var(--gps);
   animation:loc-pulse 1.4s ease-in-out infinite}
 #t-loc[data-state="gps"]{background:var(--gps);color:var(--on-accent);border-color:var(--gps)}
+#t-loc[data-state="gps"][data-follow="paused"]{background:var(--paper);color:var(--gps);
+  border-color:var(--gps);border-style:double;border-width:3px}
 #t-loc[data-state="error"]{background:var(--paper);color:var(--warn);border-color:var(--warn)}
 #t-loc[data-state="held"]{background:var(--paper);color:var(--gps);
   border-color:var(--gps);border-style:dashed}

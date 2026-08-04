@@ -14,9 +14,13 @@ text.
    - refused or nothing happened → note the red message text exactly, and
      confirm the map did **not** move anywhere
 3a. **Pan away** deliberately while tracking, then wait for a few GPS updates.
-    The map must stay where you put it — report immediately if it snaps back.
+    The map must stay where you put it, the location control should say that
+    follow is paused, and the km/accuracy should keep updating — report if GPS
+    stops or the camera snaps back.
 3b. **Tap ◎ again.** It must recentre on you and must **not** stop tracking
-    (Stop GPS should still be visible).
+    (Stop GPS should still be visible). Then walk or ride far enough for a few
+    fixes: the camera should advance with you at the same zoom, biased slightly
+    toward the route ahead rather than leaving you at the top edge.
 3c. If you can, test somewhere with poor signal (indoors, dense trees). With a
     large ± figure the view should be **wider**, not tighter.
 4. Tap **Stop GPS**. Confirm the button changes to a dashed outline, the
@@ -53,30 +57,44 @@ text.
     Route, points, profile and ahead list should all still be there, with a
     "No background map" notice.
 
-## Release C — night and power
+## Release D — dark map, ride follow, night and power
 
 10a. Open **Info → Appearance**. Check System, Light and Dark:
    - the sheet, toolbar, position card, profile and form controls all change;
    - the route/POI classification remains understandable on the basemap;
    - close and reopen the Home Screen app: the chosen setting should remain;
    - choose System, then change the iPhone appearance: the board should follow.
+   Now open **Layers** with System/Dark active:
+   - Auto should say and show **Dark (OpenFreeMap)**, with readable roads/labels
+     and OpenFreeMap/OpenMapTiles/OpenStreetMap attribution;
+   - choose Cycling, switch Light/Dark, and confirm the explicit Cycling choice
+     is not overridden;
+   - choose Auto again and confirm it follows appearance and remains selected
+     after reopening the app;
+   - with weak/no signal, the board should fall back to Cycling or the plain
+     grid without losing the route, markers, GPS or Ahead information.
 10b. In Dark mode, scrub and pin on the elevation profile. Its line, fill and
     cursor must remain clear, and no text or control should disappear.
-10c. Open **Info → Screen**. With **Keep screen awake while tracking** on:
+10c. With live GPS following, check portrait and landscape, then pan and zoom.
+    Camera movement must pause while GPS stays live; ◎ must resume it. If iOS
+    supplies a heading, a short blue direction line should appear; no line is
+    expected when heading is unavailable. Stop GPS and then choose ⊕ in a
+    separate run: neither may allow a late fix to move the camera.
+10d. Open **Info → Screen**. With **Keep screen awake while tracking** on:
    - before GPS starts, the text should say it is ready, not active;
    - after a valid GPS fix, it should say active where iOS supports Wake Lock;
    - leave the phone untouched for longer than the normal Auto-Lock interval;
    - tap **Stop GPS**: the active claim must disappear immediately;
    - start GPS again, then choose ⊕: manual takeover must release it too;
    - lock the phone manually: it must still lock (expected and required).
-10d. If iOS says the API is unsupported or releases the lock, confirm GPS and
+10e. If iOS says the API is unsupported or releases the lock, confirm GPS and
     ahead distances continue normally. Copy the diagnostic report and include
     `wakeLockSupported`, `wakeLockActive`, `wakeLockLastEvent` and any error.
-10e. Open **Info → Offline storage**. Note the initial status. Press **Ask the
+10f. Open **Info → Offline storage**. Note the initial status. Press **Ask the
     browser to keep offline data** once; report whether it becomes Granted,
     Not granted or Unsupported. No result is a promise that iOS will never
     evict data, so the Airplane Mode reload remains the decisive field check.
-10f. At the top of Info, confirm **Release C** shows the same 12-character
+10g. At the top of Info, confirm **Release D** shows the same 12-character
     build marker as **Copy diagnostic report** and contains no personal ferry
     booking reference.
 

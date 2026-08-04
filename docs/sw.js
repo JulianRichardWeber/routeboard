@@ -1,8 +1,8 @@
 /* Route Board service worker — cache-first for the shell, versioned by build. */
-const BUILD = "8da7806a8f91";
+const BUILD = "89da9211977d";
 const BASE = "/routeboard/";
 const CACHE = "routeboard-" + BUILD;
-const ASSETS = ["index.html", "app.js", "app.css", "leaflet.js", "leaflet.css", "manifest.webmanifest", "icon.svg", "icon-180.png", "icon-192.png", "icon-512.png", "favicon-32.png", "data.json", "./"];
+const ASSETS = ["index.html", "app.js", "app.css", "leaflet.js", "leaflet.css", "maplibre-gl.js", "maplibre-gl.css", "leaflet-maplibre-gl.js", "maplibre-LICENSE.txt", "leaflet-maplibre-LICENSE.txt", "manifest.webmanifest", "icon.svg", "icon-180.png", "icon-192.png", "icon-512.png", "favicon-32.png", "data.json", "./"];
 
 self.addEventListener("install", (e) => {
   e.waitUntil((async () => {

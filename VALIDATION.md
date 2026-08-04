@@ -1,6 +1,6 @@
 # Validation
 
-**Core/UI suite: 603 checks, 0 failures.**
+**Core/UI suite: 648 checks, 0 failures.**
 **Isolated service-worker integration suite: 15 checks × 3 consecutive runs, 0 failures.**
 
 Two suites, deliberately. Counts below are stated as *assertions*, not
@@ -15,9 +15,42 @@ Both suites run against private temporary workspaces using headless Chrome via
 behaviour. See "Device-dependent" at the end, and use `DEVICE-CHECKLIST.md`
 for that.
 
+## Release D / CP6: dark basemap and ride follow
+
+The current 648-assertion core/UI result consists of the verified 603-check
+Release C baseline plus 45 CP6 assertions. CP6 covers:
+
+- real MapLibre GL 5.23.0 / Leaflet-adapter 0.1.3 layer creation and ready state using a deterministic
+  cross-origin style response, correct OpenFreeMap/OpenMapTiles/OpenStreetMap
+  attribution, local runtime assets and retained vendor licences;
+- Auto selection following the resolved appearance, explicit basemap choices
+  overriding appearance changes, versioned persistence, malformed-state
+  fallback and independent diagnostics;
+- isolated dark-provider failure falling back to a genuinely loaded Cycling
+  layer without corrupting the rider's Auto preference;
+- live GPS camera advancement with stable zoom and route-ahead bias, optional
+  heading, reduced motion, real mobile touch-pan pause, first-fix pause while
+  acquiring, and ◎ recentre/resume without restarting the watch;
+- Stop GPS and manual takeover clearing follow, with stale callbacks unable to
+  revive either tracking or the camera; and
+- a read-only diagnostic/API surface that distinguishes GPS lifecycle,
+  position ownership, basemap preference, resolved layer and camera follow.
+
+The deterministic style and tile responses validate application behavior, not
+OpenFreeMap availability. The production map remains a third-party, online
+dependency with no application-controlled service guarantee. Runtime
+JavaScript/CSS are vendored; styles, fonts and vector/raster tiles are not
+cached for offline use. Failure leaves the route, POIs, GPS, profile and Ahead
+information available on Cycling or the plain grid.
+
+Headless Chromium proves the state machine and WebGL integration, not the
+physical iPhone's graphics driver, touch feel, GPS heading quality or mobile
+network behavior. Those checks are listed separately below and in
+`DEVICE-CHECKLIST.md`.
+
 ## Release C / CP5: night, power and release overview
 
-The current 603-assertion core/UI result consists of the verified 426-check
+The 603-assertion Release C result consisted of the verified 426-check
 Release B baseline plus 177 CP5 assertions. CP5 covers:
 
 - pre-paint and runtime Light/Dark/System agreement, persistence, malformed
@@ -41,7 +74,7 @@ The Wake Lock API is stubbed for deterministic lifecycle testing. That proves
 the application state machine, not iOS support or power behaviour on a real
 phone. Those checks remain in `DEVICE-CHECKLIST.md`.
 
-No dark tile provider was added: the UI and elevation profile are themed, but
+At Release C, no dark tile provider was added: the UI and elevation profile were themed, but
 the selected third-party basemap keeps its own appearance. This avoids adding
 a new provider, attribution terms, network dependency and offline expectation
 without a separate product decision.
@@ -352,7 +385,7 @@ assertions:
 |---|---|
 | SW scope | `/routeboard/` |
 | Cache name | `routeboard-<12-hex build hash>`, hash includes `sw.js`'s own source |
-| Precached | shell, `app.js`, `leaflet.js`, `data.json`, CSS, manifest, icons |
+| Precached | shell, application/Leaflet/MapLibre runtimes, `data.json`, CSS, licences, manifest, icons |
 | Offline reload | route, ahead list and route length all intact, no errors |
 | Tiles cached | **no** — provider policy |
 | **Real second-build update** | banner appears from an actual rebuild (not simulated); reload happens on `controllerchange`; build hash changes; old cache is gone, exactly one cache remains |
@@ -399,6 +432,12 @@ states are present in the shipped bundle.
 7. **VoiceOver.** Roles, labels and focus order are in place, but no
    screen-reader pass was run.
 8. **Battery** over a real riding day.
+9. **OpenFreeMap dark rendering on iPhone WebGL**, including labels, attribution,
+   rotation changes and fallback on a weak mobile connection.
+10. **Ride-follow feel with real GPS**: stable zoom, route-ahead framing,
+    touch-pan pause, ◎ resume and no camera movement after Stop/manual takeover.
+11. **Device heading quality.** The indicator is deliberately absent when iOS
+    supplies no heading; its stability while cycling cannot be inferred from a stub.
 
 ## Known trade-offs
 
@@ -407,10 +446,12 @@ states are present in the shipped bundle.
 - Esri World Imagery attribution is a static, abbreviated credit rather than
   their dynamically-fetched per-tile source list, which would need an extra
   network call per view to retrieve properly; documented rather than
-  implemented, since satellite is one of four basemaps and not the default.
+  implemented, since satellite is one of several basemaps and not the default.
 - POI tags are trimmed to a useful subset in the shipped bundle; the full OSM
   tag set stays in `app-data.json`.
-- No offline basemap. OsmAnd already carries that; see the architecture
+- No offline basemap. The dark style and all provider tiles remain online-only;
+  the cached route, POIs and application fall back to the plain grid. OsmAnd
+  already carries an offline map; see the architecture
   decision recorded earlier in this project's history.
 - The board draws simplified geometry at low zoom (up to 140 m visual error);
   every number it reports still comes from the full 69,130-point track.

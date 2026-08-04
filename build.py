@@ -503,6 +503,8 @@ def main():
 
     # ---- assemble dist ----------------------------------------------------
     assets = ["index.html", "app.js", "app.css", "leaflet.js", "leaflet.css",
+              "maplibre-gl.js", "maplibre-gl.css", "leaflet-maplibre-gl.js",
+              "maplibre-LICENSE.txt", "leaflet-maplibre-LICENSE.txt",
               "manifest.webmanifest", "icon.svg",
               "icon-180.png", "icon-192.png", "icon-512.png", "favicon-32.png"]
     for a in assets:
@@ -537,14 +539,22 @@ def main():
     html = open(os.path.join(args.out, "index.html"), encoding="utf-8").read()
     css = open(os.path.join(SRC, "app.css"), encoding="utf-8").read()
     lcss = open(os.path.join(SRC, "leaflet.css"), encoding="utf-8").read()
+    mlcss = open(os.path.join(SRC, "maplibre-gl.css"), encoding="utf-8").read()
     ljs = open(os.path.join(SRC, "leaflet.js"), encoding="utf-8").read()
+    mljs = open(os.path.join(SRC, "maplibre-gl.js"), encoding="utf-8").read()
+    mlleaflet = open(os.path.join(SRC, "leaflet-maplibre-gl.js"), encoding="utf-8").read()
     ajs = open(os.path.join(SRC, "app.js"), encoding="utf-8").read()
     data = open(dpath, encoding="utf-8").read()
     one = html
     one = one.replace('<link rel="stylesheet" href="leaflet.css">',
                       "<style>%s</style>" % lcss)
+    one = one.replace('<link rel="stylesheet" href="maplibre-gl.css">',
+                      "<style>%s</style>" % mlcss)
     one = one.replace('<link rel="stylesheet" href="app.css">', "<style>%s</style>" % css)
     one = one.replace('<script src="leaflet.js"></script>', "<script>%s</script>" % ljs)
+    one = one.replace('<script src="maplibre-gl.js"></script>', "<script>%s</script>" % mljs)
+    one = one.replace('<script src="leaflet-maplibre-gl.js"></script>',
+                      "<script>%s</script>" % mlleaflet)
     one = one.replace('<script src="app.js"></script>',
                       "<script>window.RB_INLINE_DATA=%s;</script>\n<script>%s</script>"
                       % (data, ajs))

@@ -173,8 +173,12 @@
 
   /* ---------------- state ---------------- */
   let D = null, RI = null, ELE = null, ELES = null, SMOOTH_WIN = 150;
-  let map, routeLayers = {}, poiLayer, meMarker, meCircle, pinMarker, profMarker;
+  let map, routeLayers = {}, poiLayer, meMarker, meCircle, meHeadingLine,
+    pinMarker, profMarker;
   let me = null, meAcc = null, watchId = null;
+  let followActive = false, followPausedByUser = false;
+  let followCameraChange = false, followUpdates = 0, lastFollow = null;
+  let lastGpsHeading = null, lastGpsSpeed = null;
   // Sticky diagnostic history for GPS fix quality. Never cleared by a state
   // transition -- only overwritten by a NEW valid fix -- so it answers "how
   // good was the last real GPS reading we ever got this session", independent
@@ -510,6 +514,18 @@
                  granted: storagePersistGranted, queryInFlight: storagePersistQueryInFlight,
                  requestInFlight: storagePersistInFlight, error: storagePersistError };
       },
+      basemapState: function () {
+        return { preference: basemapPreference, resolved: currentBasemapId,
+                 source: basemapPreferenceSource, ready: tileOK,
+                 fallback: diag.basemapFallback || null,
+                 storageError: basemapSlot.error };
+      },
+      followState: function () {
+        return { active: followActive, pausedByUser: followPausedByUser,
+                 updates: followUpdates, last: lastFollow,
+                 heading: lastGpsHeading, speed: lastGpsSpeed,
+                 headingVisible: !!(meHeadingLine && meHeadingLine.getLatLngs().length) };
+      },
       // Return a detached snapshot: callers may inspect it, but mutating the
       // returned object can never alter the release copy or diagnostics.
       release: function () { return JSON.parse(JSON.stringify(RELEASE)); },
@@ -577,37 +593,113 @@
   const BASEMAPS = [
     // CyclOSM: attribution text as published by the CyclOSM project (the
     // style credit plus the standard OSM data credit, both linked).
-    ["Cycling (CyclOSM)", "https://{s}.tile-cyclosm.openstreetmap.fr/cyclosm/{z}/{x}/{y}.png",
-      { maxZoom: 20, subdomains: "abc",
+    { id: "cycling", name: "Cycling (CyclOSM)", kind: "raster",
+      url: "https://{s}.tile-cyclosm.openstreetmap.fr/cyclosm/{z}/{x}/{y}.png",
+      opt: { maxZoom: 20, subdomains: "abc",
         attribution: '<a href="https://github.com/cyclosm/cyclosm-cartocss-style/releases" '
           + 'target="_blank" rel="noopener noreferrer" title="CyclOSM - Open Bicycle render">'
-          + 'CyclOSM</a> | Map data: ' + OSM_ATTR }],
+          + 'CyclOSM</a> | Map data: ' + OSM_ATTR } },
+    // OpenFreeMap's public Dark style: real vector cartography, not a CSS
+    // inversion of cycling tiles. MapLibre and its Leaflet adapter are pinned
+    // and vendored locally; only the style/tiles/glyphs are remote. Their
+    // public instance needs no account, key or cookie, but has no SLA, so this
+    // layer always falls back to CyclOSM if WebGL or the provider fails.
+    { id: "dark", name: "Dark (OpenFreeMap)", kind: "vector",
+      url: "https://tiles.openfreemap.org/styles/dark",
+      opt: { maxZoom: 20,
+        attribution: '<a href="https://openfreemap.org" target="_blank" '
+          + 'rel="noopener noreferrer">OpenFreeMap</a> © '
+          + '<a href="https://openmaptiles.org" target="_blank" '
+          + 'rel="noopener noreferrer">OpenMapTiles</a> · ' + OSM_ATTR } },
     // OpenTopoMap: their required credit line is "Map data: (OSM+SRTM) | Map
     // style: (OpenTopoMap, CC-BY-SA)" -- reproduced with links, not shortened.
-    ["Terrain", "https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png",
-      { maxZoom: 17, subdomains: "abc",
+    { id: "terrain", name: "Terrain", kind: "raster",
+      url: "https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png",
+      opt: { maxZoom: 17, subdomains: "abc",
         attribution: "Map data: " + OSM_ATTR + ", <a href=\"https://www.usgs.gov/centers/eros/science/usgs-eros-archive-digital-elevation-shuttle-radar-topography-mission-srtm\" "
           + 'target="_blank" rel="noopener noreferrer">SRTM</a> | Map style: '
           + '<a href="https://opentopomap.org" target="_blank" rel="noopener noreferrer">© OpenTopoMap</a> '
           + '(<a href="https://creativecommons.org/licenses/by-sa/3.0/" target="_blank" '
-          + 'rel="noopener noreferrer">CC-BY-SA</a>)' }],
-    ["Standard", "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
-      { maxZoom: 19, attribution: OSM_ATTR }],
+          + 'rel="noopener noreferrer">CC-BY-SA</a>)' } },
+    { id: "standard", name: "Standard", kind: "raster",
+      url: "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
+      opt: { maxZoom: 19, attribution: OSM_ATTR } },
     // Esri World Imagery: Esri's terms ask for "Esri" at minimum; full source
     // credit is dynamic per-tile and not fetched here (see README). Their
     // attribution page is linked so anyone checking can find the live list.
-    ["Satellite", "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
-      { maxZoom: 19,
+    { id: "satellite", name: "Satellite", kind: "raster",
+      url: "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+      opt: { maxZoom: 19,
         attribution: '<a href="https://www.esri.com/en-us/legal/terms/data-attributions" '
           + 'target="_blank" rel="noopener noreferrer">Esri, Maxar, Earthstar Geographics, '
-          + 'and the GIS community</a>' }],
-    ["None — offline", null, {}]
+          + 'and the GIS community</a>' } },
+    { id: "none", name: "None — offline", kind: "none", url: null, opt: {} }
   ];
-  let baseLayer = null, tileOK = false;
+  const BASEMAP_KEY = "routeboard:basemap";
+  const BASEMAP_VERSION = 1;
+  const basemapSlot = makeStorageSlot(BASEMAP_KEY, BASEMAP_VERSION);
+  const BASEMAP_PREFERENCES = ["auto"].concat(BASEMAPS.map((b) => b.id));
+  let basemapPreference = "auto";
+  let basemapPreferenceSource = "default";
+  let currentBasemapId = null;
+  let baseLayer = null, tileOK = false, basemapGeneration = 0;
+
+  function basemapById(id) {
+    return BASEMAPS.find((b) => b.id === id) || BASEMAPS[0];
+  }
+  function loadBasemapPreference() {
+    const raw = basemapSlot.read();
+    if (raw === undefined) { basemapPreferenceSource = "fallback"; return "auto"; }
+    if (raw === null) { basemapPreferenceSource = "default"; return "auto"; }
+    let parsed;
+    try { parsed = JSON.parse(raw); }
+    catch (e) { basemapPreferenceSource = "fallback"; return "auto"; }
+    const valid = parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      && parsed.v === BASEMAP_VERSION && typeof parsed.basemap === "string"
+      && BASEMAP_PREFERENCES.indexOf(parsed.basemap) >= 0;
+    if (!valid) { basemapPreferenceSource = "fallback"; return "auto"; }
+    basemapPreferenceSource = "saved";
+    return parsed.basemap;
+  }
+  function resolvedBasemapId() {
+    if (basemapPreference !== "auto") return basemapPreference;
+    return resolvedTheme === "dark" ? "dark" : "cycling";
+  }
+  function saveBasemapPreference(pref) {
+    basemapPreference = pref;
+    if (basemapSlot.write({ v: BASEMAP_VERSION, basemap: pref })) {
+      basemapPreferenceSource = "saved";
+    } else {
+      basemapPreferenceSource = "memory";
+    }
+  }
+
+  function markBasemapReady(token) {
+    if (token !== basemapGeneration) return;
+    tileOK = true;
+    diag.basemapReadyAt = new Date().toISOString();
+  }
+
+  function handleBasemapFailure(token) {
+    if (token !== basemapGeneration || tileOK || !baseLayer) return;
+    const failed = currentBasemapId;
+    if (failed === "dark") {
+      diag.basemapFallback = "dark→cycling";
+      setBase("cycling", { fallback: true });
+      banner("<b>Dark map unavailable</b>Using the cycling map instead. The route, "
+        + "GPS and points remain available.", "info");
+      return;
+    }
+    diag.basemapFallback = failed + "→none";
+    setBase("none", { fallback: true });
+    banner("<b>No background map</b>Tiles did not load — you are offline, or the "
+      + "network blocked them. The route, all points, your position, the profile "
+      + "and everything ahead still work.", "info");
+  }
 
   function initMap(pts) {
     map = L.map("map", { preferCanvas: true, zoomControl: !COARSE, tap: true });
-    setBase(0);
+    basemapPreference = loadBasemapPreference();
     const L1 = decodePoly(D.route.levels[0].poly, 5);
     const L2 = decodePoly(D.route.levels[1].poly, 5);
     const L3 = decodePoly(D.route.levels[2].poly, 5);
@@ -615,7 +707,16 @@
     routeLayers.line = L.polyline(L3, { color: "#D2481B", weight: COARSE ? 4.5 : 3.5, opacity: .95 }).addTo(map);
     routeLayers.sets = [L3, L2, L1];
     map.fitBounds(L.polyline(L1).getBounds(), { padding: [22, 22] });
+    // MapLibre needs a real Leaflet center and zoom during onAdd(). Raster
+    // layers tolerate being queued before the first view, but the vector
+    // adapter cannot construct its internal map until fitBounds has loaded
+    // the Leaflet map.
+    setBase(resolvedBasemapId());
     map.on("zoomend", pickLevel);
+    map.on("dragstart", () => pauseFollow("manual-pan"));
+    map.on("zoomstart", () => {
+      if (!followCameraChange) pauseFollow("manual-zoom");
+    });
     pickLevel();
 
     // bidirectional sync: tapping the route locates that point in the profile
@@ -635,30 +736,83 @@
     poiLayer = L.layerGroup().addTo(map);
     L.control.scale({ imperial: false, position: "bottomleft" }).addTo(map);
 
-    setTimeout(() => {
-      if (!tileOK && baseLayer) {
-        setBase(4);
-        banner("<b>No background map</b>Tiles did not load — you are offline, or the "
-          + "network blocked them. The route, all points, your position, the profile "
-          + "and everything ahead still work.", "info");
-      }
-    }, 5000);
   }
   function mk(stroke, fill) {
     return { radius: 7, color: stroke, weight: 2, fillColor: fill, fillOpacity: 1 };
   }
-  function setBase(i) {
+  function setBase(id, options) {
+    const opts = options || {};
+    const entry = basemapById(id);
+    const token = ++basemapGeneration;
     if (baseLayer) { map.removeLayer(baseLayer); baseLayer = null; }
-    body.classList.toggle("notiles", i === 4);
-    const [, url, opt] = BASEMAPS[i];
-    if (url) {
-      baseLayer = L.tileLayer(url, opt);
-      baseLayer.on("tileload", () => { tileOK = true; });
-      baseLayer.addTo(map);
+    tileOK = false;
+    currentBasemapId = entry.id;
+    body.classList.toggle("notiles", entry.kind === "none");
+    body.classList.toggle("darkmap", entry.id === "dark");
+    if (entry.url) {
+      try {
+        if (entry.kind === "vector") {
+          if (!window.maplibregl || !L.maplibreGL) throw new Error("MapLibre unavailable");
+          baseLayer = L.maplibreGL({
+            style: entry.url,
+            interactive: false,
+            attributionControl: { customAttribution: entry.opt.attribution }
+          });
+          baseLayer.addTo(map);
+          const gl = baseLayer.getMaplibreMap();
+          gl.on("load", () => markBasemapReady(token));
+          // A tiny cached/local style can finish synchronously during
+          // addTo(), before this listener is attached. Account for that
+          // legitimate fast path as well as the normal asynchronous load.
+          if ((gl.loaded && gl.loaded()) || (gl.isStyleLoaded && gl.isStyleLoaded())) {
+            markBasemapReady(token);
+          }
+          gl.on("error", (e) => {
+            diag.basemapError = String((e && e.error && e.error.message) || "dark map error").slice(0, 160);
+          });
+        } else {
+          baseLayer = L.tileLayer(entry.url, entry.opt);
+          baseLayer.on("tileload", () => markBasemapReady(token));
+          baseLayer.addTo(map);
+        }
+      } catch (e) {
+        diag.basemapError = String(e && e.message || e).slice(0, 160);
+        if (entry.id === "dark") {
+          setBase("cycling", { fallback: true });
+          return;
+        }
+      }
+      setTimeout(() => handleBasemapFailure(token), 5000);
+    } else {
+      tileOK = false;
     }
-    diag.basemap = BASEMAPS[i][0];
-    $$("#basemaps button").forEach((b, k) =>
-      b.setAttribute("aria-current", k === i ? "true" : "false"));
+    diag.basemap = entry.name;
+    diag.basemapId = entry.id;
+    diag.basemapFallback = opts.fallback ? (diag.basemapFallback || "fallback") : null;
+    renderBasemapButtons();
+  }
+
+  function chooseBasemap(pref) {
+    if (BASEMAP_PREFERENCES.indexOf(pref) < 0) return;
+    saveBasemapPreference(pref);
+    setBase(resolvedBasemapId());
+  }
+
+  function syncBasemapToTheme() {
+    if (!map || basemapPreference !== "auto") return;
+    const id = resolvedBasemapId();
+    if (id !== currentBasemapId) setBase(id);
+    else renderBasemapButtons();
+  }
+
+  function renderBasemapButtons() {
+    $$("#basemaps button").forEach((b) => {
+      const pref = b.dataset.basemapPreference;
+      b.setAttribute("aria-current", pref === basemapPreference ? "true" : "false");
+      if (pref === "auto") {
+        b.textContent = "Auto (" + basemapById(resolvedBasemapId()).name + ")";
+      }
+    });
   }
   function pickLevel() {
     const z = map.getZoom();
@@ -852,12 +1006,28 @@
     $("#t-fit").addEventListener("click", () =>
       map.fitBounds(L.polyline(routeLayers.sets[2]).getBounds(), { padding: [22, 22] }));
     const bm = $("#basemaps");
-    BASEMAPS.forEach(([name], i) => {
+    const auto = document.createElement("button");
+    auto.type = "button";
+    auto.dataset.basemapPreference = "auto";
+    auto.onclick = () => {
+      chooseBasemap("auto");
+      bm.hidden = true;
+      $("#t-layers").setAttribute("aria-expanded", "false");
+    };
+    bm.appendChild(auto);
+    BASEMAPS.forEach((entry) => {
       const b = document.createElement("button");
-      b.type = "button"; b.textContent = name;
-      b.onclick = () => { setBase(i); bm.hidden = true; $("#t-layers").setAttribute("aria-expanded", "false"); };
+      b.type = "button";
+      b.textContent = entry.name;
+      b.dataset.basemapPreference = entry.id;
+      b.onclick = () => {
+        chooseBasemap(entry.id);
+        bm.hidden = true;
+        $("#t-layers").setAttribute("aria-expanded", "false");
+      };
       bm.appendChild(b);
     });
+    renderBasemapButtons();
     $("#t-layers").addEventListener("click", function () {
       const open = bm.hidden;
       bm.hidden = !open;
@@ -889,6 +1059,134 @@
   /* ---------------- position ---------------- */
 
   const REDUCED_MOTION = window.matchMedia("(prefers-reduced-motion: reduce)");
+
+  /* ---------------- ride-follow camera ----------------
+     A live GPS watch and a following camera are deliberately separate facts.
+     GPS remains authoritative while the rider pans or zooms to inspect the
+     map; that gesture pauses only the camera. Tapping ◎ resumes and recentres.
+
+     Later fixes keep the current zoom exactly stable. The camera target is
+     biased a short distance along the planned route so the rider sees what is
+     coming, while framePadding() keeps it clear of the sheet/tool column. */
+  const FOLLOW_AHEAD_MIN_M = 250;
+  const FOLLOW_AHEAD_MAX_M = 600;
+  const FOLLOW_MIN_MOVE_PX = 8;
+
+  function setFollow(active, reason, pausedByUser) {
+    followActive = !!active;
+    followPausedByUser = !!pausedByUser;
+    diag.followReason = reason || null;
+    if (document.getElementById("t-loc")) renderPositionUI();
+  }
+
+  function pauseFollow(reason) {
+    if (!followActive || gpsLifecycle === "idle" || gpsLifecycle === "error") return false;
+    setFollow(false, reason || "manual-map-action", true);
+    posMsg("Map follow paused — GPS is still live. Tap ◎ to resume.", true);
+    return true;
+  }
+
+  function withFollowCamera(fn) {
+    followCameraChange = true;
+    try { return fn(); }
+    finally { followCameraChange = false; }
+  }
+
+  function visibleMapCentreFor(target) {
+    const pad = framePadding();
+    const size = map.getSize();
+    const desired = L.point(
+      (pad.paddingTopLeft.x + size.x - pad.paddingBottomRight.x) / 2,
+      (pad.paddingTopLeft.y + size.y - pad.paddingBottomRight.y) / 2
+    );
+    const z = map.getZoom();
+    const targetPx = map.project(target, z);
+    const centrePx = targetPx.add(size.divideBy(2)).subtract(desired);
+    return map.unproject(centrePx, z);
+  }
+
+  function followTarget() {
+    if (!me) return null;
+    const p = me.proj;
+    const usableRoute = p && p.off <= Math.max(250, (meAcc || 0) * 2.5);
+    if (!usableRoute) return L.latLng(me[0], me[1]);
+    const speed = (lastGpsSpeed != null && isFinite(lastGpsSpeed))
+      ? Math.max(0, lastGpsSpeed) : 0;
+    const aheadM = Math.max(FOLLOW_AHEAD_MIN_M,
+      Math.min(FOLLOW_AHEAD_MAX_M, speed * 55));
+    const ahead = RI.at(Math.min(RI.total, p.m + aheadM));
+    // Bias 42% toward the route-ahead point. The rider stays in the rear half
+    // of the usable viewport without being pushed against the sheet edge.
+    return L.latLng(
+      me[0] + (ahead.lat - me[0]) * 0.42,
+      me[1] + (ahead.lon - me[1]) * 0.42
+    );
+  }
+
+  function followOnPosition(reason) {
+    if (!followActive || gpsLifecycle !== "tracking" || !me || !map) return false;
+    const target = followTarget();
+    if (!target) return false;
+    const centre = visibleMapCentreFor(target);
+    const currentPx = map.latLngToContainerPoint(map.getCenter());
+    const targetPx = map.latLngToContainerPoint(centre);
+    const movePx = currentPx.distanceTo(targetPx);
+    if (reason === "update" && movePx < FOLLOW_MIN_MOVE_PX) {
+      lastFollow = { reason: "dead-zone", movePx: +movePx.toFixed(1),
+                     zoom: map.getZoom(), at: new Date().toISOString() };
+      return false;
+    }
+    const animate = !REDUCED_MOTION.matches && reason !== "first";
+    withFollowCamera(() => {
+      if (typeof map.stop === "function") map.stop();
+      map.panTo(centre, { animate: animate, duration: animate ? 0.35 : 0 });
+    });
+    followUpdates++;
+    lastFollow = { reason: reason, movePx: +movePx.toFixed(1),
+                   zoom: map.getZoom(), animated: animate,
+                   at: new Date().toISOString() };
+    return true;
+  }
+
+  function resumeFollow(reason) {
+    if (watchId == null) return false;
+    setFollow(true, reason || "location-button", false);
+    if (me && gpsLifecycle === "tracking") {
+      frameOnPosition("recentre");
+      lastFollow = { reason: "recentre", movePx: null, zoom: map.getZoom(),
+                     animated: !REDUCED_MOTION.matches, at: new Date().toISOString() };
+    }
+    return true;
+  }
+
+  function headingEnd(lat, lon, heading, metres) {
+    const brng = heading * Math.PI / 180;
+    const phi1 = lat * Math.PI / 180, lam1 = lon * Math.PI / 180;
+    const d = metres / R;
+    const phi2 = Math.asin(Math.sin(phi1) * Math.cos(d)
+      + Math.cos(phi1) * Math.sin(d) * Math.cos(brng));
+    const lam2 = lam1 + Math.atan2(Math.sin(brng) * Math.sin(d) * Math.cos(phi1),
+      Math.cos(d) - Math.sin(phi1) * Math.sin(phi2));
+    return [phi2 * 180 / Math.PI, lam2 * 180 / Math.PI];
+  }
+
+  function renderHeading() {
+    const valid = me && lastGpsHeading != null && isFinite(lastGpsHeading)
+      && posSource === "gps";
+    if (!valid) {
+      if (meHeadingLine) meHeadingLine.setLatLngs([]);
+      return;
+    }
+    const length = Math.max(28, Math.min(75, (lastGpsSpeed || 0) * 8));
+    const end = headingEnd(me[0], me[1], lastGpsHeading, length);
+    if (!meHeadingLine) {
+      meHeadingLine = L.polyline([me, end], { color: "#1462A8", weight: 4,
+        opacity: .9, interactive: false, className: "rb-heading" }).addTo(map);
+    } else {
+      meHeadingLine.setLatLngs([me, end]);
+    }
+    if (meMarker) meMarker.bringToFront();
+  }
 
   /* Camera framing for a location fix.
      Rather than a fixed zoom, we frame a circle around the rider whose radius
@@ -950,11 +1248,11 @@
       || Math.abs(targetZoom - map.getZoom()) > 2;
     const animate = !REDUCED_MOTION.matches && !far && reason !== "first";
 
-    map.fitBounds(bounds, Object.assign({
+    withFollowCamera(() => map.fitBounds(bounds, Object.assign({
       maxZoom: 17,          // never closer than this even on a perfect fix
       animate: animate,
       duration: animate ? 0.5 : 0
-    }, pad));
+    }, pad)));
     diag.lastFrame = { reason: reason, accuracy: Math.round(acc),
                        radius_m: Math.round(radius), zoom: map.getZoom(),
                        animated: animate };
@@ -1066,10 +1364,19 @@
     const name = derivedPositionState();
     const s = LOC_STATES[name] || LOC_STATES.unset;
     const b = $("#t-loc");
+    let label = s.label;
+    if (name === "gps") {
+      label = followActive
+        ? "Following live GPS — tap to recentre"
+        : "GPS live — map follow paused; tap to resume";
+    } else if (name === "acquiring" && followPausedByUser) {
+      label = "Acquiring location — map follow paused; tap to resume";
+    }
     b.setAttribute("aria-pressed", s.pressed);
     b.setAttribute("aria-busy", s.busy);
-    b.setAttribute("aria-label", s.label);
+    b.setAttribute("aria-label", label);
     b.dataset.state = name;
+    b.dataset.follow = followActive ? "active" : followPausedByUser ? "paused" : "off";
     const g = b.querySelector("span");
     if (g) g.textContent = s.glyph;
   }
@@ -1108,16 +1415,18 @@
   }
 
   function onLocButton() {
-    // Tracking already running: this is a RECENTRE, never a stop. Stopping is
+    // Tracking already running: this RESUMES FOLLOW + recentres, never a stop.
+    // Stopping is
     // the separate "Stop GPS" control, so a one-handed mis-tap while riding
     // cannot silently kill the watch.
     if (watchId != null) {
       if (me) {
-        frameOnPosition("recentre");
+        resumeFollow("location-button");
         posMsg(gpsLifecycle === "acquiring"
-          ? "Showing last known position while a new fix is acquired."
-          : "", true);
+          ? "Showing last known position while a new fix is acquired. Map follow will resume with it."
+          : "Following live GPS.", true);
       } else {
+        setFollow(true, "location-button", false);
         posMsg("Still acquiring a first fix — nothing to centre on yet.", true);
       }
       return;
@@ -1184,6 +1493,10 @@
     // "stopping tracking always releases it" structurally true rather than
     // three call sites that have to be kept in agreement by hand.
     releaseWakeLock("released-gps-ended");
+    setFollow(false, "gps-ended", false);
+    lastGpsHeading = null;
+    lastGpsSpeed = null;
+    renderHeading();
     gpsToken++;
     if (watchId != null) navigator.geolocation.clearWatch(watchId);
     watchId = null;
@@ -1212,6 +1525,10 @@
     // for as long as acquisition takes. Only a VALID fix (onFix) or a FAILURE
     // that started from "unset" (failAcquisition) ever changes posSource.
     gpsLifecycle = "acquiring";
+    // Starting GPS expresses an intent to ride-follow. A deliberate map pan
+    // or zoom while acquisition is pending can still pause that intent before
+    // the first fix arrives.
+    setFollow(true, "gps-started", false);
     currentGeoError = null;    // a fresh attempt supersedes any stale "current" failure
     firstFixDone = false;
     renderPositionUI();
@@ -1290,17 +1607,25 @@
     // the screen on. requestWakeLock() is idempotent while a lock is held,
     // so the repeated fixes of a live watch do not create a second sentinel.
     requestWakeLock("gps-tracking");
-    setMe(pos.coords.latitude, pos.coords.longitude, pos.coords.accuracy);
+    const heading = (typeof pos.coords.heading === "number" && isFinite(pos.coords.heading))
+      ? pos.coords.heading : null;
+    const speed = (typeof pos.coords.speed === "number" && isFinite(pos.coords.speed))
+      ? Math.max(0, pos.coords.speed) : null;
+    lastGpsHeading = heading;
+    lastGpsSpeed = speed;
+    setMe(pos.coords.latitude, pos.coords.longitude, pos.coords.accuracy, heading, speed);
     if (first) {
-      // Move the camera ONCE, on the first valid fix of this watch. Every
-      // later update repaints the marker only, so panning and inspecting the
-      // area is never fought by the map. Recentring afterwards is an explicit
-      // tap on the location button. This is also what makes "first fix
+      // The first valid fix frames once if follow intent is still active. If
+      // the rider panned while acquisition was pending, the fix updates the
+      // marker without stealing the camera; ◎ resumes explicitly. This is
+      // also what makes "first fix
       // replaces manual/held" work: the very first fix of ANY new watch --
       // whichever source it started from -- always frames and always takes
       // over as "gps".
       firstFixDone = true;
-      frameOnPosition("first");
+      if (followActive) frameOnPosition("first");
+    } else if (followActive) {
+      followOnPosition("update");
     }
     posMsg("", true);
   }
@@ -1319,7 +1644,7 @@
     gpsLifecycle = "idle";
     currentGeoError = null;   // the user has taken explicit control; any pending failure is moot
     renderPositionUI();
-    setMe(latlng.lat, latlng.lng, null);   // manual never carries a GPS accuracy
+    setMe(latlng.lat, latlng.lng, null, null, null); // manual never carries GPS quality
     // The exact wording from the spec ("GPS tracking stopped") is only true
     // when a watch was actually running; showing it unconditionally would
     // claim something happened that didn't, the first time ⊕ is ever tapped.
@@ -1328,8 +1653,10 @@
       : "Position set manually. Tap ◎ for live GPS.", true);
     openSheet();
   }
-  function setMe(lat, lon, acc) {
+  function setMe(lat, lon, acc, heading, speed) {
     me = [lat, lon]; meAcc = acc;
+    if (heading == null) lastGpsHeading = null;
+    if (speed == null) lastGpsSpeed = null;
     if (!meMarker) {
       meCircle = L.circle(me, { radius: acc || 0, color: "#1462A8", weight: 1,
         fillColor: "#1462A8", fillOpacity: .1, interactive: false }).addTo(map);
@@ -1345,6 +1672,7 @@
     // a glance than two colours plus text.
     meMarker.setStyle({ fillColor: posSource === "manual" ? "#7A3FA0" : "#1462A8" });
     meCircle.setStyle({ opacity: acc ? 1 : 0, fillOpacity: acc ? .1 : 0 });
+    renderHeading();
     renderPosition();
     renderNext();
     if (activeTab === "profile") drawProfile();
@@ -1738,6 +2066,13 @@
       distanceSource: RI.cumSource,
       pois: D.pois.length,
       basemap: diag.basemap, tilesLoaded: tileOK,
+      basemapId: currentBasemapId,
+      basemapPreference: basemapPreference,
+      basemapPreferenceSource: basemapPreferenceSource,
+      basemapPreferenceSchemaVersion: BASEMAP_VERSION,
+      basemapPreferenceStorageError: basemapSlot.error,
+      basemapFallback: diag.basemapFallback || null,
+      basemapError: diag.basemapError || null,
       // ---- category preferences ---------------------------------------
       // enabledCategories: the set actually in effect right now. source
       // says how it got there: "default" (nothing saved / first use),
@@ -1787,6 +2122,16 @@
       // explicitly namespaced "last", i.e. history) -- only currentGeoError
       // clearing signals that the immediate problem is resolved.
       lastGeoError: lastGeoError,
+      // ---- ride-follow camera (CP6) ------------------------------------
+      // GPS can remain live while followActive is false: a deliberate map
+      // pan/zoom pauses only the camera. ◎ resumes. Later follow updates keep
+      // zoom stable and bias the visible centre along the planned route.
+      followActive: followActive,
+      followPausedByUser: followPausedByUser,
+      followUpdates: followUpdates,
+      lastFollow: lastFollow,
+      gpsHeading: lastGpsHeading,
+      gpsSpeed: lastGpsSpeed,
       // ---- theme (CP5) -------------------------------------------------
       // themePreference is what the rider chose; resolvedTheme is what is
       // actually painted. They differ whenever the preference is "system".
@@ -2149,6 +2494,9 @@
     // A canvas holds pixels, not styles: CSS custom properties cannot reach
     // it, so it must be repainted explicitly on every theme change.
     if (typeof RI !== "undefined" && RI) drawProfile();
+    // Automatic basemap selection follows the RESOLVED theme. An explicit
+    // basemap choice is never overridden by an OS appearance change.
+    if (typeof map !== "undefined" && map) syncBasemapToTheme();
   }
 
   function setThemePreference(pref, persist) {
@@ -2540,8 +2888,8 @@
      stale; the suite asserts that no 12-hex literal appears in this block and
      that what is shown equals the document's real marker. */
   const RELEASE = {
-    name: "Release C",
-    tagline: "Night reading, screen-awake tracking and a clearer Info tab.",
+    name: "Release D",
+    tagline: "A dark road map and a camera that follows your live ride.",
     features: [
       "The full 1,187 km route, its elevation profile and every point of interest, all held on the device.",
       "Works with no signal at all after one successful load — the route, the profile, your position and every distance ahead.",
@@ -2550,6 +2898,10 @@
       "Marker shape and fill carry meaning as well as colour, so the map still reads in greyscale."
     ],
     whatsNew: [
+      "A true dark vector basemap that follows the System/Dark appearance setting, with Cycling as its safe fallback.",
+      "Live GPS now follows your progress while keeping the current zoom stable and showing more of the route ahead.",
+      "Pan or zoom the map to pause only the camera; GPS stays live, and tapping ◎ recentres and resumes follow.",
+      "A short heading indicator when the device supplies a trustworthy direction.",
       "Light, dark and system themes, applied across the whole board including the elevation profile.",
       "An option to keep the screen awake while GPS is tracking.",
       "An honest report of whether the browser has marked the offline copy as persistent.",
@@ -2566,7 +2918,8 @@
       "The operating system may release it at any time — low battery is the usual reason.",
       "It does not create background GPS: tracking does not continue when the page is hidden.",
       "Locking the phone by hand still turns the screen off, as it should.",
-      "Basemap tiles are never stored offline; the board falls back to a plain grid without them.",
+      "Basemap styles and tiles are never stored offline; without a network the route and points remain on a plain grid.",
+      "The dark map is supplied by OpenFreeMap and needs WebGL; if it cannot load, the board tries Cycling automatically.",
       "Point data is an OpenStreetMap snapshot, not a live feed — phone ahead before relying on it."
     ]
   };
