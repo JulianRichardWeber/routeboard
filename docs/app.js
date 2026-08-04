@@ -191,6 +191,8 @@
   // see loadCategoryPrefs(). Starts empty so nothing here silently guesses.
   const enabled = new Set();
   let maxOff = 3000;
+  let fieldView = "route";
+  let nearbyRadius = 5000;
 
   /* ---------------- category preferences: storage + fallback ----------
      One namespaced, versioned localStorage object holds the user's category
@@ -448,6 +450,7 @@
     initMap(pts);
     initCats();
     initTabs();
+    initFieldReadiness();
     initPosition();
     initProfile();
     initLegend();
@@ -526,6 +529,10 @@
                  heading: lastGpsHeading, speed: lastGpsSpeed,
                  headingVisible: !!(meHeadingLine && meHeadingLine.getLatLngs().length) };
       },
+      // Release E field-planning state is read-only and detached. It exposes
+      // the inputs and derived results needed for field diagnosis, never a
+      // setter, storage handle or booking reference.
+      fieldState: function () { return fieldStateSnapshot(); },
       // Return a detached snapshot: callers may inspect it, but mutating the
       // returned object can never alter the release copy or diagnostics.
       release: function () { return JSON.parse(JSON.stringify(RELEASE)); },
@@ -1733,6 +1740,358 @@
     }
     return best;
   }
+
+  /* ---------------- Release E: field readiness ----------------
+     Four small tools share the existing position and POI data without
+     changing their ownership rules:
+       - Along route / Nearby keeps route and straight-line distance distinct.
+       - Water outlook finds long gaps between mapped drinkable sources.
+       - Ferry readiness turns one local planning target into a required pace.
+       - Curated coastal stops are explicit off-route options with official
+         source links, not injected OSM features or claims of live availability.
+     ------------------------------------------------------------------ */
+  const WATER_GAP_KM = 25;
+  const FERRY_KEY = "routeboard:ferryPlan";
+  const FERRY_VERSION = 1;
+  const FERRY_DEFAULT = { v: FERRY_VERSION, departure: "2026-08-18T16:30", pace: 100 };
+  const FERRY_OFFICIAL_CHECKIN_MIN = 60;
+  const FERRY_PLANNING_BUFFER_MIN = 90;
+  const FERRY_CHECKIN_URL = "https://help.irishferries.com/en/support/solutions/articles/80001073041-check-in-times";
+  const ferrySlot = makeStorageSlot(FERRY_KEY, FERRY_VERSION);
+  let ferryPlan = Object.assign({}, FERRY_DEFAULT);
+  let ferryPlanSource = "default"; // default | saved | fallback | memory
+  let waterGaps = [];
+
+  const COASTAL_STOPS = [
+    {
+      id: "fermanville", kind: "Quiet campsite", name: "Camping de la Plage, Fermanville",
+      y: 49.6916012, x: -1.4383048,
+      note: "A quiet nature campsite about 400 m from the sea; the official listing emphasises no entertainment or bustle.",
+      url: "https://www.encotentin.fr/campings/camping-de-la-plage/"
+    },
+    {
+      id: "barfleur", kind: "Seaside campsite", name: "Camping municipal La Blanche Nef, Barfleur",
+      y: 49.6759008, x: -1.2669477,
+      note: "Direct beach access and Barfleur about 500 m away. The official tourism page asks visitors to contact the site directly.",
+      url: "https://www.encotentin.fr/campings/camping-municipal-de-barfleur-la-blanche-nef/"
+    },
+    {
+      id: "collignon", kind: "Final-day swim", name: "Collignon beach",
+      y: 49.6566161, x: -1.5699583,
+      note: "A swimming stop close to the ferry terminal; supervised during published daytime hours in July and August.",
+      url: "https://www.encotentin.fr/loisirs/plage-de-collignon-a-tourlaville/"
+    },
+    {
+      id: "jonville", kind: "Swimming option", name: "Jonville beach",
+      y: 49.6102253, x: -1.2425205,
+      note: "A broad east-coast beach option if there is enough buffer for a longer detour beyond Cherbourg.",
+      url: "https://www.encotentin.fr/loisirs/plage-de-jonville/"
+    }
+  ];
+
+  function showPoi(p) {
+    map.setView([p.y, p.x], Math.max(map.getZoom(), 15));
+    L.popup({ maxWidth: 300, autoPanPadding: [18, 70] })
+      .setLatLng([p.y, p.x]).setContent(popup(p)).openOn(map);
+    closeSheet();
+  }
+
+  function nearbyEntries() {
+    if (!me) return [];
+    return AHEAD.filter((entry) => entry[0] !== "Obstacle").map(([label, test]) => {
+      let best = null, dist = Infinity;
+      D.pois.forEach((p) => {
+        if (!test(p)) return;
+        const d = hav(me, [p.y, p.x]);
+        if (d <= nearbyRadius && d < dist) { best = p; dist = d; }
+      });
+      return best ? { label: label, poi: best, metres: dist } : null;
+    }).filter(Boolean).sort((a, b) => a.metres - b.metres);
+  }
+
+  function renderNearby() {
+    const list = document.getElementById("nearby-list");
+    const empty = document.getElementById("nearby-empty");
+    if (!list || !empty) return;
+    list.innerHTML = "";
+    if (!me) {
+      empty.hidden = false;
+      empty.textContent = "Set a GPS or manual position to search nearby.";
+      return;
+    }
+    const rows = nearbyEntries();
+    empty.hidden = rows.length > 0;
+    if (!rows.length) {
+      empty.textContent = "No practical service of these types is mapped within "
+        + (nearbyRadius / 1000) + " km. Try a wider radius.";
+      return;
+    }
+    rows.forEach((row) => {
+      const p = row.poi;
+      const li = document.createElement("li");
+      const name = p.n && p.n !== row.label ? " · " + p.n : "";
+      li.innerHTML = '<button type="button"><span>' + esc(row.label + name) + "</span>"
+        + '<span class="r num">' + (row.metres / 1000).toFixed(1) + " km"
+        + '<br><span class="muted">straight line · route km ' + p.k.toFixed(1)
+        + "</span></span></button>";
+      li.querySelector("button").onclick = () => showPoi(p);
+      list.appendChild(li);
+    });
+  }
+
+  function buildWaterGaps() {
+    const src = D.pois.filter((p) => p.c === "water" && DRINKABLE.indexOf(p.w) >= 0
+      && p.o <= maxOff).map((p) => p.k).sort((a, b) => a - b);
+    // Several OSM features can describe the same physical source. Treat
+    // points within 50 m along the route as one source so duplicate tagging
+    // cannot hide a real gap.
+    const unique = [];
+    src.forEach((km) => {
+      if (!unique.length || km - unique[unique.length - 1] > 0.05) unique.push(km);
+    });
+    const gaps = [];
+    for (let i = 0; i < unique.length - 1; i++) {
+      const length = unique[i + 1] - unique[i];
+      if (length > WATER_GAP_KM) gaps.push({ start: unique[i], end: unique[i + 1], length: length });
+    }
+    return gaps;
+  }
+
+  function waterOutlookState() {
+    const havePos = !!(me && me.proj);
+    const km = havePos ? me.proj.km : 0;
+    const inside = waterGaps.find((g) => km > g.start && km < g.end);
+    if (inside) return { phase: "inside", km: km, gap: inside,
+      remaining: inside.end - km, havePosition: havePos };
+    const next = waterGaps.find((g) => g.start >= km);
+    if (!next) return { phase: "clear", km: km, gap: null, remaining: 0, havePosition: havePos };
+    return { phase: next.start - km <= 25 ? "approach" : "future", km: km, gap: next,
+      remaining: next.start - km, havePosition: havePos };
+  }
+
+  function renderWaterOutlook() {
+    waterGaps = buildWaterGaps();
+    const el = document.getElementById("water-outlook");
+    if (!el) return;
+    const st = waterOutlookState();
+    let main, meta, tone;
+    if (st.phase === "inside") {
+      main = "Water gap: " + st.remaining.toFixed(1) + " km to the next mapped drinking water";
+      meta = "This " + st.gap.length.toFixed(1) + " km stretch runs from route km "
+        + st.gap.start.toFixed(1) + " to " + st.gap.end.toFixed(1) + ".";
+      tone = "urgent";
+    } else if (st.phase === "approach") {
+      main = "Long water gap starts in " + st.remaining.toFixed(1) + " km";
+      meta = "The mapped drinking-water point near km " + st.gap.start.toFixed(1)
+        + " is followed by " + st.gap.length.toFixed(1) + " km with no further confirmed source.";
+      tone = "caution";
+    } else if (st.phase === "future") {
+      main = "Next water gap over 25 km starts in " + st.remaining.toFixed(1) + " km";
+      meta = "It runs " + st.gap.length.toFixed(1) + " km, from route km "
+        + st.gap.start.toFixed(1) + " to " + st.gap.end.toFixed(1) + ".";
+      tone = "good";
+    } else {
+      main = "No mapped drinking-water gap over 25 km remains ahead";
+      meta = "This is based on confirmed potable points within " + maxOff
+        + " m of the route.";
+      tone = "good";
+    }
+    if (!st.havePosition) meta += " Calculated from the route start until you set a position.";
+    meta += " Map data is a snapshot, not a guarantee that a source works or is accessible.";
+    el.innerHTML = '<p class="field-status" data-tone="' + tone + '"><strong>'
+      + esc(main) + '</strong></p><p class="field-meta">' + esc(meta) + "</p>";
+  }
+
+  function validFerryPlan(value) {
+    if (!(value && typeof value === "object" && !Array.isArray(value)
+      && value.v === FERRY_VERSION
+      && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(value.departure)
+      && Number.isFinite(+value.pace) && +value.pace >= 30 && +value.pace <= 250)) return false;
+    const m = value.departure.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/);
+    const y = +m[1], month = +m[2], day = +m[3], hour = +m[4], minute = +m[5];
+    const calendar = new Date(Date.UTC(y, month - 1, day));
+    return month >= 1 && month <= 12 && hour <= 23 && minute <= 59
+      && calendar.getUTCFullYear() === y && calendar.getUTCMonth() === month - 1
+      && calendar.getUTCDate() === day;
+  }
+
+  function loadFerryPlan() {
+    const raw = ferrySlot.read();
+    if (raw === undefined) { ferryPlanSource = "fallback"; return Object.assign({}, FERRY_DEFAULT); }
+    if (raw === null) { ferryPlanSource = "default"; return Object.assign({}, FERRY_DEFAULT); }
+    try {
+      const parsed = JSON.parse(raw);
+      if (validFerryPlan(parsed)) {
+        ferryPlanSource = "saved";
+        return { v: FERRY_VERSION, departure: parsed.departure, pace: +parsed.pace };
+      }
+    } catch (e) { /* safe fallback below */ }
+    ferryPlanSource = "fallback";
+    return Object.assign({}, FERRY_DEFAULT);
+  }
+
+  function ferryDeparture(plan) {
+    // The trip target is in Normandy during summer time (UTC+02:00). Keeping
+    // the offset explicit prevents a rider's device time zone from shifting
+    // the target while travelling.
+    const d = new Date(plan.departure + ":00+02:00");
+    return Number.isFinite(d.getTime()) ? d : null;
+  }
+
+  function ferryClock(d) {
+    try {
+      return new Intl.DateTimeFormat("en-GB", { timeZone: "Europe/Paris", weekday: "short",
+        day: "numeric", month: "short", hour: "2-digit", minute: "2-digit",
+        hourCycle: "h23" }).format(d);
+    } catch (e) { return d.toISOString().slice(0, 16).replace("T", " "); }
+  }
+
+  function ferryStateSnapshot() {
+    const dep = ferryDeparture(ferryPlan);
+    const km = me && me.proj ? me.proj.km : 0;
+    const remainingKm = Math.max(0, RI.total / 1000 - km);
+    if (!dep) return { valid: false, source: ferryPlanSource };
+    const planning = new Date(dep.getTime() - FERRY_PLANNING_BUFFER_MIN * 60000);
+    const official = new Date(dep.getTime() - FERRY_OFFICIAL_CHECKIN_MIN * 60000);
+    const msLeft = planning.getTime() - Date.now();
+    const ridingDays = msLeft > 0 ? Math.max(1, Math.ceil(msLeft / 86400000)) : 0;
+    const required = ridingDays ? remainingKm / ridingDays : Infinity;
+    let tone = "urgent", label = "Planning target has passed";
+    if (ridingDays && required <= ferryPlan.pace) { tone = "good"; label = "On schedule at your chosen pace"; }
+    else if (ridingDays && required <= ferryPlan.pace * 1.2) { tone = "caution"; label = "Tight against your chosen pace"; }
+    else if (ridingDays) { label = "More distance per day is needed"; }
+    return {
+      valid: true, source: ferryPlanSource, departure: dep.toISOString(),
+      planningTarget: planning.toISOString(), officialCheckIn: official.toISOString(),
+      remainingKm: +remainingKm.toFixed(1), ridingDays: ridingDays,
+      requiredKmPerDay: Number.isFinite(required) ? +required.toFixed(1) : null,
+      comfortableKmPerDay: ferryPlan.pace, tone: tone, label: label,
+      positionSource: me && me.proj ? "position" : "route-start"
+    };
+  }
+
+  function renderFerryStatus() {
+    const el = document.getElementById("ferry-status");
+    if (!el) return;
+    const st = ferryStateSnapshot();
+    if (!st.valid) { el.textContent = "The saved planning target is invalid."; return; }
+    const dep = ferryDeparture(ferryPlan);
+    const planning = new Date(dep.getTime() - FERRY_PLANNING_BUFFER_MIN * 60000);
+    const official = new Date(dep.getTime() - FERRY_OFFICIAL_CHECKIN_MIN * 60000);
+    const required = st.requiredKmPerDay == null ? "—" : st.requiredKmPerDay.toFixed(1);
+    let meta = st.remainingKm.toFixed(1) + " km remain";
+    if (st.positionSource === "route-start") meta += " from the route start (set a position for a live figure)";
+    meta += ". " + st.ridingDays + " calendar riding day" + (st.ridingDays === 1 ? "" : "s")
+      + " including today · " + required + " km/day required · "
+      + st.comfortableKmPerDay + " km/day chosen.";
+    el.innerHTML = '<p class="field-status" data-tone="' + st.tone + '"><strong>'
+      + esc(st.label) + "</strong></p>"
+      + '<p class="field-meta">Departure ' + esc(ferryClock(dep))
+      + " (Cherbourg local). Official cyclist check-in deadline: " + esc(ferryClock(official))
+      + ". Planning target: " + esc(ferryClock(planning)) + " (90-minute buffer).</p>"
+      + '<p class="field-meta"><a class="field-link" href="' + FERRY_CHECKIN_URL
+      + '" target="_blank" rel="noopener noreferrer">Official check-in guidance</a></p>'
+      + '<p class="field-meta">' + esc(meta) + "</p>";
+  }
+
+  function syncFerryInputs() {
+    const parts = ferryPlan.departure.split("T");
+    document.getElementById("ferry-date").value = parts[0] || "";
+    document.getElementById("ferry-time").value = parts[1] || "";
+    document.getElementById("ferry-pace").value = String(ferryPlan.pace);
+  }
+
+  function saveFerryInputs(useDefault) {
+    const note = document.getElementById("ferry-save-note");
+    let candidate;
+    if (useDefault) candidate = Object.assign({}, FERRY_DEFAULT);
+    else candidate = {
+      v: FERRY_VERSION,
+      departure: document.getElementById("ferry-date").value + "T"
+        + document.getElementById("ferry-time").value,
+      pace: +document.getElementById("ferry-pace").value
+    };
+    if (!validFerryPlan(candidate) || !ferryDeparture(candidate)) {
+      note.textContent = "Enter a valid date, time and a daily distance between 30 and 250 km.";
+      return;
+    }
+    ferryPlan = candidate;
+    if (ferrySlot.write(candidate)) { ferryPlanSource = "saved"; note.textContent = "Plan saved on this device."; }
+    else { ferryPlanSource = "memory"; note.textContent = "Plan applied for this session; the browser could not save it."; }
+    syncFerryInputs();
+    renderFerryStatus();
+  }
+
+  function renderCoastalStops() {
+    const el = document.getElementById("coastal-stops");
+    if (!el) return;
+    el.innerHTML = "";
+    COASTAL_STOPS.forEach((stop) => {
+      const route = RI.project(stop.y, stop.x, RI.total / 1000, 60);
+      const fromMe = me ? hav(me, [stop.y, stop.x]) / 1000 : null;
+      const routeOff = route ? route.off / 1000 : null;
+      const article = document.createElement("article");
+      article.className = "coastal-stop";
+      article.innerHTML = "<h4>" + esc(stop.kind + " · " + stop.name) + "</h4>"
+        + "<p>" + esc(stop.note) + "</p>"
+        + '<p class="field-meta">' + (fromMe == null ? "" : fromMe.toFixed(1) + " km from your position · ")
+        + (routeOff == null ? "" : routeOff.toFixed(1) + " km straight-line from the planned route") + "</p>"
+        + '<div class="coastal-actions"><button type="button">Show on map</button>'
+        + '<a href="https://maps.apple.com/?ll=' + stop.y + "," + stop.x
+        + '" target="_blank" rel="noopener noreferrer">Apple Maps</a>'
+        + '<a href="' + esc(stop.url) + '" target="_blank" rel="noopener noreferrer">Official info</a></div>';
+      article.querySelector("button").onclick = () => {
+        map.setView([stop.y, stop.x], 14);
+        L.popup({ maxWidth: 300 }).setLatLng([stop.y, stop.x])
+          .setContent("<b>" + esc(stop.name) + "</b><br>" + esc(stop.note)).openOn(map);
+        closeSheet();
+      };
+      el.appendChild(article);
+    });
+  }
+
+  function setFieldView(next) {
+    fieldView = next === "nearby" ? "nearby" : "route";
+    document.getElementById("route-view").hidden = fieldView !== "route";
+    document.getElementById("nearby-view").hidden = fieldView !== "nearby";
+    document.getElementById("mode-route").setAttribute("aria-pressed", String(fieldView === "route"));
+    document.getElementById("mode-nearby").setAttribute("aria-pressed", String(fieldView === "nearby"));
+    renderNearby();
+  }
+
+  function fieldStateSnapshot() {
+    const water = waterOutlookState();
+    return {
+      view: fieldView, nearbyRadiusM: nearbyRadius,
+      nearbyResults: nearbyEntries().length,
+      waterGapThresholdKm: WATER_GAP_KM, waterGapCount: waterGaps.length,
+      waterLargestGapKm: waterGaps.length
+        ? +Math.max.apply(null, waterGaps.map((g) => g.length)).toFixed(3) : null,
+      waterPhase: water.phase,
+      waterGap: water.gap ? { start: +water.gap.start.toFixed(3), end: +water.gap.end.toFixed(3),
+        length: +water.gap.length.toFixed(3) } : null,
+      ferry: ferryStateSnapshot(), ferryPlanSchemaVersion: FERRY_VERSION,
+      ferryPlanStorageError: ferrySlot.error,
+      coastalStops: COASTAL_STOPS.map((s) => s.id)
+    };
+  }
+
+  function initFieldReadiness() {
+    ferryPlan = loadFerryPlan();
+    syncFerryInputs();
+    document.getElementById("mode-route").addEventListener("click", () => setFieldView("route"));
+    document.getElementById("mode-nearby").addEventListener("click", () => setFieldView("nearby"));
+    document.getElementById("nearby-radius").addEventListener("change", (e) => {
+      nearbyRadius = +e.target.value;
+      renderNearby();
+    });
+    document.getElementById("ferry-save").addEventListener("click", () => saveFerryInputs(false));
+    document.getElementById("ferry-reset").addEventListener("click", () => saveFerryInputs(true));
+    waterGaps = buildWaterGaps();
+    setFieldView("route");
+    renderCoastalStops();
+  }
+
   function renderNext() {
     // Calculations are unchanged: with no position we still measure from km 0.
     // What changes is that we now SAY so. Previously the panel printed
@@ -1776,6 +2135,10 @@
     rem.innerHTML = '<span class="muted">To Cherbourg</span><span class="r num">'
       + (RI.total / 1000 - km).toFixed(0) + " km</span>";
     ul.appendChild(rem);
+    renderNearby();
+    renderWaterOutlook();
+    renderFerryStatus();
+    renderCoastalStops();
   }
 
   /* ---------------- elevation profile ---------------- */
@@ -2132,6 +2495,11 @@
       lastFollow: lastFollow,
       gpsHeading: lastGpsHeading,
       gpsSpeed: lastGpsSpeed,
+      // ---- field readiness (Release E) -------------------------------
+      // A detached summary only. Distances retain their stated semantics:
+      // route planning is along-route; nearby/coastal figures are straight
+      // line. No booking reference or exact public check-in is stored here.
+      fieldReadiness: fieldStateSnapshot(),
       // ---- theme (CP5) -------------------------------------------------
       // themePreference is what the rider chose; resolvedTheme is what is
       // actually painted. They differ whenever the preference is "system".
@@ -2888,8 +3256,8 @@
      stale; the suite asserts that no 12-hex literal appears in this block and
      that what is shown equals the document's real marker. */
   const RELEASE = {
-    name: "Release D",
-    tagline: "A dark road map and a camera that follows your live ride.",
+    name: "Release E",
+    tagline: "Field decisions for water, nearby services, the ferry and a final coastal buffer.",
     features: [
       "The full 1,187 km route, its elevation profile and every point of interest, all held on the device.",
       "Works with no signal at all after one successful load — the route, the profile, your position and every distance ahead.",
@@ -2898,6 +3266,10 @@
       "Marker shape and fill carry meaning as well as colour, so the map still reads in greyscale."
     ],
     whatsNew: [
+      "A Nearby view that finds the nearest useful service by straight-line distance, independent of which map layers are visible.",
+      "Warnings for mapped drinking-water gaps over 25 km, recalculated for the selected route corridor.",
+      "A local ferry-readiness plan showing distance remaining, days available and the daily pace required.",
+      "Curated quiet-camping and swimming options near Cherbourg, with official information and clear straight-line distance labels.",
       "A true dark vector basemap that follows the System/Dark appearance setting, with Cycling as its safe fallback.",
       "Live GPS now follows your progress while keeping the current zoom stable and showing more of the route ahead.",
       "Pan or zoom the map to pause only the camera; GPS stays live, and tapping ◎ recentres and resumes follow.",

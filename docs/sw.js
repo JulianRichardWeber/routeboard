@@ -1,5 +1,5 @@
 /* Route Board service worker — cache-first for the shell, versioned by build. */
-const BUILD = "89da9211977d";
+const BUILD = "0809c203e9b5";
 const BASE = "/routeboard/";
 const CACHE = "routeboard-" + BUILD;
 const ASSETS = ["index.html", "app.js", "app.css", "leaflet.js", "leaflet.css", "maplibre-gl.js", "maplibre-gl.css", "leaflet-maplibre-gl.js", "maplibre-LICENSE.txt", "leaflet-maplibre-LICENSE.txt", "manifest.webmanifest", "icon.svg", "icon-180.png", "icon-192.png", "icon-512.png", "favicon-32.png", "data.json", "./"];

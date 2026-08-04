@@ -107,13 +107,72 @@
       </nav>
 
       <section class="panel" data-panel="ahead">
-        <p class="eyebrow">Next along the route</p>
-        <p id="ahead-qual" class="qual" hidden>From route start — set your position for
-          relevant results.</p>
-        <ul id="next-list" class="ahead"></ul>
-        <p class="note">Distances ahead are measured <b>along the route</b>.
-          “Off route” is a straight-line perpendicular distance to the route
-          line, not a cycling detour.</p>
+        <div class="field-modes" role="group" aria-label="Service distance mode">
+          <button type="button" id="mode-route" aria-pressed="true">Along route</button>
+          <button type="button" id="mode-nearby" aria-pressed="false">Nearby</button>
+        </div>
+
+        <div id="route-view">
+          <p class="eyebrow">Next along the route</p>
+          <p id="ahead-qual" class="qual" hidden>From route start — set your position for
+            relevant results.</p>
+          <ul id="next-list" class="ahead"></ul>
+          <p class="note">Distances ahead are measured <b>along the route</b>.
+            “Off route” is a straight-line perpendicular distance to the route
+            line, not a cycling detour.</p>
+        </div>
+
+        <div id="nearby-view" hidden>
+          <div class="field-head">
+            <p class="eyebrow">Nearest practical services</p>
+            <label>Within
+              <select id="nearby-radius" aria-label="Nearby search radius">
+                <option value="2000">2 km</option>
+                <option value="5000" selected>5 km</option>
+                <option value="10000">10 km</option>
+                <option value="20000">20 km</option>
+              </select>
+            </label>
+          </div>
+          <p id="nearby-empty" class="qual">Set a GPS or manual position to search nearby.</p>
+          <ul id="nearby-list" class="ahead"></ul>
+          <p class="note">Nearby distances are <b>straight-line</b> distances from your
+            position, not road or cycling distances. Hidden map layers are still searched.</p>
+        </div>
+
+        <section class="field-card" id="water-card" aria-labelledby="water-title">
+          <p class="eyebrow" id="water-title">Drinking-water outlook</p>
+          <div id="water-outlook"></div>
+        </section>
+
+        <section class="field-card" id="ferry-card" aria-labelledby="ferry-title">
+          <p class="eyebrow" id="ferry-title">Ferry readiness</p>
+          <div id="ferry-status"></div>
+          <details id="ferry-settings">
+            <summary>Adjust planning target</summary>
+            <div class="field-grid">
+              <label>Departure date<input id="ferry-date" type="date"
+                min="2026-08-04" max="2026-08-31"></label>
+              <label>Departure time<input id="ferry-time" type="time"></label>
+              <label>Comfortable distance per day
+                <span class="input-unit"><input id="ferry-pace" type="number" min="30"
+                  max="250" step="5" inputmode="numeric"><span>km</span></span>
+              </label>
+            </div>
+            <div class="field-actions">
+              <button class="btn" type="button" id="ferry-save">Save plan</button>
+              <button class="btn ghost" type="button" id="ferry-reset">Use booked 18 Aug plan</button>
+            </div>
+            <p class="note" id="ferry-save-note"></p>
+          </details>
+        </section>
+
+        <details class="field-card" id="coastal-card">
+          <summary>Coastal and camping buffer near Cherbourg</summary>
+          <div id="coastal-stops"></div>
+          <p class="note">Distances shown here are straight-line estimates. Check the
+            official page and routing before setting off; availability is not live.</p>
+        </details>
       </section>
 
       <section class="panel" data-panel="layers" hidden>

@@ -1,6 +1,6 @@
 # Validation
 
-**Core/UI suite: 648 checks, 0 failures.**
+**Core/UI suite: 698 checks, 0 failures.**
 **Isolated service-worker integration suite: 15 checks × 3 consecutive runs, 0 failures.**
 
 Two suites, deliberately. Counts below are stated as *assertions*, not
@@ -14,6 +14,31 @@ Both suites run against private temporary workspaces using headless Chrome via
 **Headless Chrome is not Safari.** Nothing here is evidence of physical iPhone
 behaviour. See "Device-dependent" at the end, and use `DEVICE-CHECKLIST.md`
 for that.
+
+## Release E / CP7: field readiness
+
+The current 698-assertion core/UI result consists of the verified 648-check
+Release D baseline plus 50 Release E assertions. Release E covers:
+
+- Along route / Nearby mode ownership, an honest no-position state, nearest
+  practical services ordered by straight-line distance, hidden-layer
+  independence and informative popups;
+- all 11 shipped-data drinking-water gaps over 25 km, the independently
+  measured 76.607 km largest gap, inside-gap distance remaining, corridor-cap
+  recalculation and snapshot/not-a-guarantee wording;
+- the booked-plan 18 August default, separate official 60-minute check-in and
+  90-minute planning targets, deterministic required-pace calculations, an
+  editable 16 August scenario, reload persistence, malformed/impossible-date
+  fallback and isolated storage failure;
+- four sourced coastal/camping options, protected official/Apple Maps links,
+  straight-line labelling and Show-on-map behaviour;
+- 420×844 DPR3, 912×420 and desktop overflow/touch targets; and
+- detached diagnostics, absence of mutation hooks and absence of the private
+  booking reference from source and release copy.
+
+Ferry timings are planning aids, not a booking-status or live-availability
+feed. Nearby/coastal figures are straight-line, not cycling distances. Water
+results inherit the limitations and snapshot date of the shipped OSM data.
 
 ## Release D / CP6: dark basemap and ride follow
 

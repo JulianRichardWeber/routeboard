@@ -94,9 +94,30 @@ text.
     browser to keep offline data** once; report whether it becomes Granted,
     Not granted or Unsupported. No result is a promise that iOS will never
     evict data, so the Airplane Mode reload remains the decisive field check.
-10g. At the top of Info, confirm **Release D** shows the same 12-character
+10g. At the top of Info, confirm **Release E** shows the same 12-character
     build marker as **Copy diagnostic report** and contains no personal ferry
     booking reference.
+
+## Release E — field readiness
+
+10h. With no position, open **Ahead → Nearby**. It must ask for a GPS or manual
+     position rather than silently measuring from the route start. Set a
+     position, hide Camping in Layers, then return to Nearby: a nearby tent
+     pitch should still be searchable because visible layers are independent
+     from service search. Every Nearby result must say **straight line**.
+10i. Read **Drinking-water outlook**. It should say whether the next mapped gap
+     over 25 km is ahead or already under way, and must call the data a
+     snapshot rather than promise that water works. Change Layers → Maximum
+     distance from route and confirm the outlook recalculates.
+10j. In **Ferry readiness**, confirm the default is Tue 18 Aug 2026 at 16:30,
+     the official cyclist cutoff is 15:30 and the safer planning target is
+     15:00. The remaining distance should change after setting your position.
+     Open Adjust planning target, temporarily choose 16 Aug if useful, then
+     press **Use booked 18 Aug plan** to restore the real booking.
+10k. Open **Coastal and camping buffer near Cherbourg**. Check Fermanville,
+     Barfleur, Collignon and Jonville; try Show on map, Apple Maps and one
+     Official info link. Treat every displayed distance as straight-line and
+     verify the site/road distance separately before relying on it.
 
 ## Optional — "Open as Web App"
 

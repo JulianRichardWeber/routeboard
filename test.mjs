@@ -3509,7 +3509,7 @@ async function main() {
         if (window.name === 'rb-clean') return;
         window.name = 'rb-clean';
         ['routeboard:theme', 'routeboard:wakeLock', 'routeboard:categoryPrefs',
-         'routeboard:basemap']
+         'routeboard:basemap', 'routeboard:ferryPlan']
           .forEach(function (k) { try { localStorage.removeItem(k); } catch (e) {} });
       } catch (e) {}
     })();
@@ -4646,7 +4646,7 @@ async function main() {
     ok('13.1 the release overview shows the real build marker from the document',
       r.build && r.build.length === 12 && r.text.indexOf(r.build) >= 0, r.build);
     ok('13.1 the release name is shown and matches the source constant',
-      r.text.indexOf(r.name) >= 0 && r.name === 'Release D', r.name);
+      r.text.indexOf(r.name) >= 0 && r.name === 'Release E', r.name);
     ok('13.2 the overview carries a feature summary, what is new, ownership and limitations',
       r.headings.length === 4 && r.items >= 15, JSON.stringify(r.headings) + ' items=' + r.items);
 
@@ -4680,7 +4680,7 @@ async function main() {
         && typeof RB.setTheme === 'undefined' && typeof RB.setWakeLock === 'undefined')) === true,
       'mutation hook found');
     ok('13.4 mutating a release snapshot cannot alter production release state',
-      (await p.evaluate(() => { const x = RB.release(); x.name = 'tampered'; return RB.release().name; })) === 'Release D',
+      (await p.evaluate(() => { const x = RB.release(); x.name = 'tampered'; return RB.release().name; })) === 'Release E',
       'release state was mutable');
 
     // staleness guards
@@ -4691,7 +4691,7 @@ async function main() {
     ok('13.5 the release information exists in exactly one source constant',
       (js.match(/const RELEASE = \{/g) || []).length === 1, 'duplicated');
     ok('13.5 the rendered release name comes from that constant, not duplicated prose',
-      (js.match(/name: "Release D"/g) || []).length === 1, 'duplicated');
+      (js.match(/name: "Release E"/g) || []).length === 1, 'duplicated');
     const d = JSON.parse((await p.evaluate(() => RB.report())).split('\n').slice(1).join('\n'));
     ok('13.5 diagnostics report the same release name that is rendered',
       d.release === r.name && d.build === r.build, d.release + '/' + d.build);
@@ -4991,6 +4991,291 @@ async function main() {
         s.d.gpsLifecycle === 'idle' && s.d.followActive === false
         && s.d.followPausedByUser === false, JSON.stringify(s.d));
       ok('14.11 CP6 exposes no production mutation hooks', s.noMutation, 'mutation hook found');
+      await p.close();
+    }
+  }
+
+  /* ===================== 15. Release E: field readiness ===================== */
+  {
+    const FIXED_NOW = '2026-08-04T08:00:00.000Z';
+
+    async function fieldPage(options = {}) {
+      const vp = options.vp || { width: 420, height: 844 };
+      const mobile = options.mobile !== false;
+      const p = await newPage(vp, mobile);
+      await p.evaluateOnNewDocument((seed, fixedNow, breakFerryRead) => {
+        try {
+          if (window.name !== 'rb-field-clean') {
+            window.name = 'rb-field-clean';
+            ['routeboard:theme', 'routeboard:wakeLock', 'routeboard:categoryPrefs',
+             'routeboard:basemap', 'routeboard:ferryPlan'].forEach((k) => localStorage.removeItem(k));
+            if (seed !== null) localStorage.setItem('routeboard:ferryPlan', seed);
+          }
+        } catch (e) {}
+        if (breakFerryRead) {
+          const original = Storage.prototype.getItem;
+          Storage.prototype.getItem = function (key) {
+            if (key === 'routeboard:ferryPlan') throw new DOMException('blocked', 'SecurityError');
+            return original.call(this, key);
+          };
+        }
+        const RealDate = Date, epoch = RealDate.parse(fixedNow);
+        class FixedDate extends RealDate {
+          constructor(...args) { super(...(args.length ? args : [epoch])); }
+          static now() { return epoch; }
+        }
+        Object.defineProperty(window, 'Date', { configurable: true, value: FixedDate });
+      }, options.seed === undefined ? null : options.seed, FIXED_NOW, !!options.breakFerryRead);
+      await p.goto(options.instrumented ? INSTR_URL : URL,
+        { waitUntil: 'networkidle2', timeout: 60000 });
+      await new Promise((r) => setTimeout(r, 1500));
+      return p;
+    }
+
+    // 15.1 Default state: distance modes, water data and ferry semantics.
+    {
+      const p = await fieldPage();
+      const s = await p.evaluate(() => ({
+        modeRoute: document.getElementById('mode-route').getAttribute('aria-pressed'),
+        modeNearby: document.getElementById('mode-nearby').getAttribute('aria-pressed'),
+        field: RB.fieldState(),
+        water: document.getElementById('water-outlook').textContent,
+        ferry: document.getElementById('ferry-status').textContent,
+        official: document.querySelector('#ferry-status a').href,
+        release: RB.release().name
+      }));
+      ok('15.1 Along route is the default and Nearby is a deliberate alternative',
+        s.modeRoute === 'true' && s.modeNearby === 'false' && s.field.view === 'route', JSON.stringify(s));
+      ok('15.1 the shipped data contains exactly 11 mapped potable-water gaps over 25 km',
+        s.field.waterGapCount === 11 && s.field.waterGapThresholdKm === 25, JSON.stringify(s.field));
+      ok('15.1 the largest shipped-data water gap is the independently measured 76.607 km',
+        s.field.waterLargestGapKm === 76.607, JSON.stringify(s.field));
+      ok('15.1 water copy names both its route-start basis and snapshot limitation',
+        /route start/i.test(s.water) && /snapshot/i.test(s.water) && /not a guarantee/i.test(s.water), s.water);
+      ok('15.1 ferry copy separates the official one-hour cutoff from the safer 90-minute plan',
+        /Official cyclist check-in deadline: Tue 18 Aug, 15:30/.test(s.ferry)
+        && /Planning target: Tue 18 Aug, 15:00 \(90-minute buffer\)/.test(s.ferry), s.ferry);
+      ok('15.1 the official check-in claim links to Irish Ferries guidance',
+        /^https:\/\/help\.irishferries\.com\//.test(s.official), s.official);
+      ok('15.1 the in-app overview identifies this as Release E', s.release === 'Release E', s.release);
+      ok('15.1 no page errors on the default field-readiness view', p._errs.length === 0, p._errs.join(' | '));
+      await p.close();
+    }
+
+    // 15.2 Nearby is position-dependent, sorted, and independent of visible layers.
+    {
+      const p = await fieldPage({ instrumented: true });
+      const before = await p.evaluate(() => {
+        document.getElementById('mode-nearby').click();
+        return { hidden: document.getElementById('nearby-empty').hidden,
+          text: document.getElementById('nearby-empty').textContent };
+      });
+      ok('15.2 Nearby asks for a position instead of silently measuring from route km 0',
+        before.hidden === false && /Set a GPS or manual position/i.test(before.text), JSON.stringify(before));
+      const after = await p.evaluate(() => {
+        const camp = RB.data.pois.find((x) => x.c === 'camping'
+          && ['tent_confirmed','tent_simple','tent_probable'].includes(x.t)
+          && ['open','customers','not_stated'].includes(x.a));
+        const cb = document.getElementById('cat-camping');
+        if (cb.checked) cb.click();
+        RB.__setPosition(camp.y, camp.x, null, 'manual');
+        document.getElementById('mode-nearby').click();
+        const rows = [...document.querySelectorAll('#nearby-list button')];
+        const metres = rows.map((b) => parseFloat(b.querySelector('.r').textContent) * 1000);
+        return {
+          campingVisible: document.getElementById('cat-camping').checked,
+          rows: rows.map((b) => b.textContent), metres,
+          emptyHidden: document.getElementById('nearby-empty').hidden,
+          state: RB.fieldState()
+        };
+      });
+      ok('15.2 a manual position produces nearby results and removes the empty state',
+        after.rows.length > 0 && after.emptyHidden, JSON.stringify(after));
+      ok('15.2 the exact campsite is found even while the Camping map layer is hidden',
+        after.campingVisible === false && /Tent pitch/.test(after.rows[0]) && after.metres[0] === 0,
+        JSON.stringify(after));
+      ok('15.2 nearest-per-type results are ordered by straight-line distance',
+        after.metres.every((x, i, a) => i === 0 || x >= a[i - 1]), JSON.stringify(after.metres));
+      ok('15.2 diagnostics report the real radius and result count without exposing a setter',
+        after.state.nearbyRadiusM === 5000 && after.state.nearbyResults === after.rows.length
+        && (await p.evaluate(() => typeof RB.setNearbyRadius)) === 'undefined', JSON.stringify(after.state));
+      await p.evaluate(() => document.querySelector('#nearby-list button').click());
+      await new Promise((r) => setTimeout(r, 150));
+      ok('15.2 selecting a hidden-layer nearby result still opens its informative popup',
+        (await p.$('.leaflet-popup')) !== null);
+      ok('15.2 no page errors from Nearby interaction', p._errs.length === 0, p._errs.join(' | '));
+      await p.close();
+    }
+
+    // 15.3 Water outlook follows the current route position and corridor cap.
+    {
+      const p = await fieldPage({ instrumented: true });
+      const s = await p.evaluate(() => {
+        const pt = RB.index.at(500000);
+        RB.__setPosition(pt.lat, pt.lon, null, 'manual');
+        const inside = RB.fieldState();
+        const copy = document.getElementById('water-outlook').textContent;
+        const off = document.getElementById('off');
+        off.value = '100';
+        off.dispatchEvent(new Event('input', { bubbles: true }));
+        return { inside, copy, narrow: RB.fieldState(), narrowCopy: document.getElementById('water-outlook').textContent };
+      });
+      ok('15.3 km 500 is correctly identified as inside the 76.607 km mapped-water gap',
+        s.inside.waterPhase === 'inside' && s.inside.waterGap.start === 485.893
+        && s.inside.waterGap.end === 562.5, JSON.stringify(s.inside));
+      ok('15.3 the inside-gap warning reports distance to the next mapped source',
+        /62\.5 km to the next mapped drinking water/.test(s.copy), s.copy);
+      ok('15.3 changing the route corridor recomputes rather than reuses stale gaps',
+        s.narrow.waterGapCount === 13 && s.narrow.waterLargestGapKm === 135.152,
+        JSON.stringify(s.narrow));
+      ok('15.3 every water state remains explicitly a mapped-data warning, not an availability promise',
+        /snapshot|not a guarantee/i.test(s.narrowCopy), s.narrowCopy);
+      ok('15.3 no page errors during water-gap recalculation', p._errs.length === 0, p._errs.join(' | '));
+      await p.close();
+    }
+
+    // 15.4 Ferry plan defaults, user editing, persistence and safe fallback.
+    {
+      const p = await fieldPage();
+      const first = await p.evaluate(() => RB.fieldState().ferry);
+      ok('15.4 booked-plan default uses 18 Aug 16:30 Cherbourg time and a 15:00 planning target',
+        first.departure === '2026-08-18T14:30:00.000Z'
+        && first.officialCheckIn === '2026-08-18T13:30:00.000Z'
+        && first.planningTarget === '2026-08-18T13:00:00.000Z', JSON.stringify(first));
+      ok('15.4 the fixed 4 Aug planning view has 15 calendar riding days and needs 79.1 km/day',
+        first.ridingDays === 15 && first.requiredKmPerDay === 79.1
+        && first.comfortableKmPerDay === 100, JSON.stringify(first));
+      const saved = await p.evaluate(() => {
+        document.getElementById('ferry-date').value = '2026-08-16';
+        document.getElementById('ferry-time').value = '16:30';
+        document.getElementById('ferry-pace').value = '80';
+        document.getElementById('ferry-save').click();
+        return { state: RB.fieldState().ferry,
+          stored: localStorage.getItem('routeboard:ferryPlan'),
+          note: document.getElementById('ferry-save-note').textContent };
+      });
+      ok('15.4 an earlier 16 Aug scenario is applied only after the user edits and saves it',
+        saved.state.departure === '2026-08-16T14:30:00.000Z'
+        && saved.state.comfortableKmPerDay === 80 && /saved on this device/i.test(saved.note), JSON.stringify(saved));
+      ok('15.4 the ferry plan is namespaced, versioned and contains no booking reference',
+        JSON.parse(saved.stored).v === 1
+        && Object.keys(JSON.parse(saved.stored)).sort().join(',') === 'departure,pace,v', saved.stored);
+      await p.reload({ waitUntil: 'networkidle2', timeout: 60000 });
+      await new Promise((r) => setTimeout(r, 1000));
+      const reloaded = await p.evaluate(() => RB.fieldState().ferry);
+      ok('15.4 the edited plan restores on reload as saved rather than reverting silently',
+        reloaded.source === 'saved' && reloaded.departure === '2026-08-16T14:30:00.000Z', JSON.stringify(reloaded));
+      await p.close();
+    }
+    {
+      const p = await fieldPage({ seed: '{bad json' });
+      const s = await p.evaluate(() => RB.fieldState());
+      ok('15.4 malformed ferry storage fails safe to the booked-plan default',
+        s.ferry.source === 'fallback' && s.ferry.departure === '2026-08-18T14:30:00.000Z', JSON.stringify(s));
+      await p.close();
+    }
+    {
+      const p = await fieldPage({ seed: JSON.stringify({ v: 1, departure: '2026-02-31T16:30', pace: 100 }) });
+      const s = await p.evaluate(() => RB.fieldState().ferry);
+      ok('15.4 an impossible calendar date is rejected rather than silently normalised',
+        s.source === 'fallback' && s.departure === '2026-08-18T14:30:00.000Z', JSON.stringify(s));
+      await p.close();
+    }
+    {
+      const p = await fieldPage({ breakFerryRead: true });
+      const s = await p.evaluate(() => ({ field: RB.fieldState(), report: JSON.parse(RB.report().split('\n').slice(1).join('\n')) }));
+      ok('15.4 a ferry-storage read failure is isolated and reported without blocking startup',
+        s.field.ferry.source === 'fallback' && s.field.ferryPlanStorageError === 'read'
+        && s.report.categoryPrefsStorageError === null, JSON.stringify(s));
+      ok('15.4 no page errors from the isolated storage failure', p._errs.length === 0, p._errs.join(' | '));
+      await p.close();
+    }
+
+    // 15.5 Curated coastal stops are transparent, sourced and actionable.
+    {
+      const p = await fieldPage({ instrumented: true });
+      const s = await p.evaluate(() => {
+        const stops = [...document.querySelectorAll('.coastal-stop')];
+        return {
+          count: stops.length,
+          text: stops.map((x) => x.textContent).join(' | '),
+          official: stops.map((x) => x.querySelector('a:last-child').href),
+          rels: stops.flatMap((x) => [...x.querySelectorAll('a')].map((a) => a.rel)),
+          ids: RB.fieldState().coastalStops,
+          cardText: document.getElementById('coastal-card').textContent
+        };
+      });
+      ok('15.5 the coastal buffer contains the two campsites and two swimming options agreed',
+        s.count === 4 && /Fermanville/.test(s.text) && /Barfleur/.test(s.text)
+        && /Collignon/.test(s.text) && /Jonville/.test(s.text), JSON.stringify(s));
+      ok('15.5 each stop links to an official Cotentin tourism source',
+        s.official.every((u) => /^https:\/\/www\.encotentin\.fr\//.test(u)), JSON.stringify(s.official));
+      ok('15.5 every external handoff is protected with noopener and noreferrer',
+        s.rels.every((x) => /noopener/.test(x) && /noreferrer/.test(x)), JSON.stringify(s.rels));
+      ok('15.5 copy labels all stop distances straight-line and warns availability is not live',
+        /straight-line/.test(s.text)
+        && /availability is not live/i.test(s.cardText), s.text);
+      await p.evaluate(() => document.querySelector('.coastal-stop button').click());
+      await new Promise((r) => setTimeout(r, 150));
+      const mapResult = await p.evaluate(() => ({ c: RB.map.getCenter(), popup: !!document.querySelector('.leaflet-popup') }));
+      ok('15.5 Show on map focuses the curated stop and displays an explanatory popup',
+        mapResult.popup && Math.abs(mapResult.c.lat - 49.6916012) < 0.01, JSON.stringify(mapResult));
+      ok('15.5 production exposes only a detached stop-id summary, not a curated-stop mutation hook',
+        (await p.evaluate(() => typeof RB.setCoastalStops)) === 'undefined' && s.ids.length === 4, JSON.stringify(s.ids));
+      ok('15.5 no page errors from coastal handoffs', p._errs.length === 0, p._errs.join(' | '));
+      await p.close();
+    }
+
+    // 15.6 Responsive/a11y and production-surface checks.
+    for (const [name, vp, mobile] of [
+      ['portrait 420x844 DPR3', { width: 420, height: 844 }, true],
+      ['landscape 912x420', { width: 912, height: 420 }, true],
+      ['desktop 1280x860', { width: 1280, height: 860 }, false]
+    ]) {
+      const p = await fieldPage({ vp, mobile });
+      const s = await p.evaluate(() => {
+        if (matchMedia('(max-width:959.98px)').matches) document.getElementById('handle').click();
+        document.getElementById('mode-nearby').click();
+        const body = document.getElementById('sheetbody');
+        const targets = [...document.querySelectorAll('.field-modes button,#nearby-radius,#ferry-save,#ferry-reset,#coastal-card>summary')]
+          .map((x) => ({ id: x.id || x.tagName, h: x.getBoundingClientRect().height }));
+        const nearbyClipped = [...document.querySelectorAll('#nearby-list button')]
+          .some((x) => x.scrollWidth > x.clientWidth + 1);
+        return { scrollW: body.scrollWidth, clientW: body.clientWidth, targets, nearbyClipped,
+          fieldW: document.querySelector('[data-panel="ahead"]').getBoundingClientRect().width };
+      });
+      ok('15.6 ' + name + ': field-readiness content has no horizontal overflow',
+        s.scrollW <= s.clientW + 1 && s.fieldW <= s.clientW + 1 && !s.nearbyClipped,
+        JSON.stringify(s));
+      ok('15.6 ' + name + ': primary controls retain at least a 44px target',
+        s.targets.every((x) => x.h >= 43.5), JSON.stringify(s.targets));
+      ok('15.6 ' + name + ': no page errors', p._errs.length === 0, p._errs.join(' | '));
+      await p.close();
+    }
+
+    // 15.7 Diagnostics, privacy and release-source invariants.
+    {
+      const p = await fieldPage();
+      const s = await p.evaluate(() => {
+        const first = RB.fieldState();
+        first.view = 'tampered'; first.coastalStops.length = 0; first.ferry.source = 'tampered';
+        return { fresh: RB.fieldState(), report: JSON.parse(RB.report().split('\n').slice(1).join('\n')),
+          noHooks: typeof RB.setFieldView === 'undefined' && typeof RB.setFerryPlan === 'undefined'
+            && typeof RB.setNearbyRadius === 'undefined' && typeof RB.setCoastalStops === 'undefined' };
+      });
+      ok('15.7 fieldState returns a detached snapshot that cannot mutate production state',
+        s.fresh.view === 'route' && s.fresh.coastalStops.length === 4
+        && s.fresh.ferry.source !== 'tampered', JSON.stringify(s.fresh));
+      ok('15.7 diagnostics include truthful field-readiness state and the Release E name',
+        s.report.release === 'Release E' && s.report.fieldReadiness.waterGapCount === 11,
+        JSON.stringify(s.report.fieldReadiness));
+      ok('15.7 Release E adds no production mutation hooks', s.noHooks, 'mutation hook found');
+      const source = readFileSync(join(HERE, 'src', 'app.js'), 'utf8')
+        + readFileSync(join(HERE, 'src', 'index.html'), 'utf8');
+      ok('15.7 no private ferry credential field is embedded in source or release copy',
+        !/bookingReference|bookingRef|reservationNumber|referenceNumber/i.test(source),
+        'private credential field found');
+      ok('15.7 no page errors from diagnostic inspection', p._errs.length === 0, p._errs.join(' | '));
       await p.close();
     }
   }
